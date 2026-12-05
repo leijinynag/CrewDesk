@@ -1,0 +1,1331 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Coding-Distribute · 3版交互原型对比</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    :root {
+      --background: #F8FAFC;
+      --card: #FFFFFF;
+      --foreground: #0F172A;
+      --muted-foreground: #64748B;
+      --border: #E2E8F0;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; }
+    .font-mono-code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+
+    /* ========== Theme A: Pixel Office (Munder Difflin Inspired) ========== */
+    .theme-pixel {
+      --px-bg: #F4EFE6;
+      --px-surface: #FFFDF8;
+      --px-surface-2: #EAE1D3;
+      --px-ink: #2C211B;
+      --px-muted: #78695E;
+      --px-border: #3B2D26;
+      --px-maroon: #7A1E2C;
+      --px-gold: #F4C95D;
+      --px-green: #2F7D4E;
+      --px-amber: #D97706;
+      --px-red: #C83737;
+      background: var(--px-bg);
+      color: var(--px-ink);
+    }
+    .px-card {
+      background: var(--px-surface);
+      border: 2px solid var(--px-border);
+      box-shadow: 3px 3px 0px var(--px-border);
+      border-radius: 6px;
+    }
+    .px-btn {
+      border: 2px solid var(--px-border);
+      box-shadow: 2px 2px 0px var(--px-border);
+      border-radius: 5px;
+      transition: transform 0.08s, box-shadow 0.08s;
+      cursor: pointer;
+    }
+    .px-btn:hover { transform: translate(-1px, -1px); box-shadow: 3px 3px 0px var(--px-border); }
+    .px-btn:active { transform: translate(1px, 1px); box-shadow: 1px 1px 0px var(--px-border); }
+    .office-floor-grid {
+      background-color: #E7DCC8;
+      background-image:
+        linear-gradient(to right, rgba(59,45,38,0.08) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(59,45,38,0.08) 1px, transparent 1px);
+      background-size: 24px 24px;
+    }
+
+    /* ========== Theme B: Cartoon Flow Studio ========== */
+    .theme-cartoon {
+      --ct-bg: #F7F8FC;
+      --ct-surface: #FFFFFF;
+      --ct-ink: #1E2433;
+      --ct-muted: #64708A;
+      --ct-border: #23293A;
+      --ct-indigo: #5B5CF6;
+      --ct-mint: #16A36D;
+      --ct-sun: #FFB703;
+      --ct-coral: #F2545B;
+      background: var(--ct-bg);
+      color: var(--ct-ink);
+    }
+    .ct-canvas-bg {
+      background-color: #F4F6FB;
+      background-image: radial-gradient(#CBD5E1 1.3px, transparent 1.3px);
+      background-size: 20px 20px;
+    }
+    .ct-node {
+      background: #FFFFFF;
+      border: 2px solid #23293A;
+      border-radius: 16px;
+      box-shadow: 0 4px 0 #23293A;
+      transition: transform 0.12s, box-shadow 0.12s;
+    }
+    .ct-node:hover { transform: translateY(-2px); box-shadow: 0 6px 0 #23293A; }
+    .ct-node-active {
+      border-color: #5B5CF6;
+      box-shadow: 0 4px 0 #5B5CF6, 0 0 0 3px rgba(91,92,246,0.18);
+    }
+    .ct-pill {
+      border: 2px solid #23293A;
+      border-radius: 999px;
+      box-shadow: 0 2px 0 #23293A;
+    }
+
+    /* ========== Theme C: Dark Cyber-Cartoon Cockpit ========== */
+    .theme-cockpit {
+      --dk-bg: #0E1117;
+      --dk-panel: #161B24;
+      --dk-panel-2: #1D2430;
+      --dk-border: #2A3344;
+      --dk-ink: #E6EDF7;
+      --dk-muted: #8B98B0;
+      background: var(--dk-bg);
+      color: var(--dk-ink);
+    }
+    .dk-card {
+      background: var(--dk-panel);
+      border: 1px solid var(--dk-border);
+      border-radius: 10px;
+    }
+
+    /* ========== Animations ========== */
+    @keyframes floatBob {
+      0%, 100% { transform: translateY(0px); }
+      50% { transform: translateY(-3px); }
+    }
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.85); }
+    }
+    @keyframes typingBounce {
+      0%, 80%, 100% { transform: translateY(0); }
+      40% { transform: translateY(-3px); }
+    }
+    .anim-bob { animation: floatBob 2.2s ease-in-out infinite; }
+    .anim-pulse { animation: pulseDot 1.4s ease-in-out infinite; }
+    .anim-type { animation: typingBounce 0.9s ease-in-out infinite; }
+
+    /* Custom scrollbars */
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-thumb { background: rgba(120,130,150,0.35); border-radius: 99px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+
+    /* Diff styles */
+    .diff-add-light { background: #E6F8EC; color: #14532D; }
+    .diff-del-light { background: #FDECEC; color: #7F1D1D; }
+    .diff-hunk-light { background: #EEF2FF; color: #3730A3; }
+    .diff-add-dark { background: rgba(34, 197, 94, 0.14); color: #86EFAC; }
+    .diff-del-dark { background: rgba(239, 68, 68, 0.16); color: #FCA5A5; }
+    .diff-hunk-dark { background: rgba(99, 102, 241, 0.16); color: #A5B4FC; }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] min-h-screen flex flex-col">
+
+  <!-- ==================== Top Prototype Switcher Shell ==================== -->
+  <header class="sticky top-0 z-40 bg-[var(--card)] border-b border-[var(--border)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+    <div class="flex items-center gap-3 min-w-0">
+      <div class="w-8 h-8 rounded-lg bg-indigo-600 text-white flex items-center justify-center font-bold text-sm shrink-0">CD</div>
+      <div class="min-w-0">
+        <div class="text-sm font-semibold truncate">Coding-Distribute 交互原型对比台</div>
+        <div class="text-xs text-[var(--muted-foreground)] truncate">点击顶部切换 3 套风格与布局 · 左侧可切换 3 个并行场景（含额度告急接管 &amp; HTML 报告）</div>
+      </div>
+    </div>
+
+    <div class="flex items-center gap-1.5 bg-[var(--background)] p-1 rounded-xl border border-[var(--border)] overflow-x-auto">
+      <button onclick="switchProto('pixel')" id="tab-pixel" class="px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap">
+        🏢 方案 A：像素办公室
+      </button>
+      <button onclick="switchProto('cartoon')" id="tab-cartoon" class="px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap">
+        🎨 方案 B：卡通节点画布
+      </button>
+      <button onclick="switchProto('cockpit')" id="tab-cockpit" class="px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap">
+        🚀 方案 C：暗黑工程驾驶舱
+      </button>
+    </div>
+
+    <div class="flex items-center gap-2">
+      <button onclick="simulateLiveEvent()" class="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--card)] hover:opacity-85 cursor-pointer flex items-center gap-1.5" title="模拟向当前运行中的任务推送一条实时 SSE 和代码 Diff">
+        <span class="w-2 h-2 rounded-full bg-emerald-500 anim-pulse"></span>
+        模拟实时 SSE/Diff
+      </button>
+      <button onclick="openConfigModal()" class="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-[var(--border)] bg-[var(--card)] hover:opacity-85 cursor-pointer">
+        ⚙️ 角色/引擎配置
+      </button>
+    </div>
+  </header>
+
+  <!-- Prototype Quick Summary Strip -->
+  <div id="proto-banner" class="px-4 py-2 text-xs border-b border-[var(--border)] bg-[var(--card)] flex flex-wrap items-center justify-between gap-2"></div>
+
+  <!-- ==================== Main Prototype Viewport ==================== -->
+  <main id="prototype-root" class="flex-1 flex flex-col min-h-[700px]"></main>
+
+  <!-- ==================== Modal: Quota Handoff / Context Export ==================== -->
+  <div id="handoff-modal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/55 p-4 backdrop-blur-xs">
+    <div class="bg-white text-slate-900 rounded-2xl border-2 border-slate-900 shadow-2xl max-w-2xl w-full overflow-hidden">
+      <div class="px-5 py-3.5 bg-amber-50 border-b-2 border-slate-900 flex items-center justify-between">
+        <div class="flex items-center gap-2.5">
+          <span class="text-xl">⚡</span>
+          <div>
+            <div class="font-bold text-sm">额度耗尽 · 上下文快照导出 &amp; 换 Agent 接管</div>
+            <div class="text-xs text-amber-800">Codex CLI (gpt-5.3-codex) 触发 429 Rate Limit，已在独立 worktree 安全冻结现场</div>
+          </div>
+        </div>
+        <button onclick="closeModal('handoff-modal')" class="w-7 h-7 rounded-lg hover:bg-amber-200/70 font-bold cursor-pointer">✕</button>
+      </div>
+      <div class="p-5 space-y-4 max-h-[75vh] overflow-y-auto">
+        <div>
+          <div class="flex items-center justify-between mb-1.5">
+            <span class="text-xs font-bold uppercase tracking-wide text-slate-500">客户端自动生成的标准化 Handoff 快照包</span>
+            <button onclick="copyHandoff()" id="copy-handoff-btn" class="text-xs px-2.5 py-1 rounded-md border border-slate-300 hover:bg-slate-100 font-medium cursor-pointer">📋 复制 Markdown 导出</button>
+          </div>
+          <pre id="handoff-preview" class="text-xs font-mono-code bg-slate-900 text-slate-100 p-3.5 rounded-xl overflow-x-auto leading-relaxed max-h-52"></pre>
+        </div>
+
+        <div>
+          <div class="text-xs font-bold uppercase tracking-wide text-slate-500 mb-2">选择接管的新 Agent（将在同一个 git worktree 无缝续跑）</div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5" id="takeover-choices">
+            <label class="border-2 border-indigo-600 bg-indigo-50/70 rounded-xl p-3 cursor-pointer flex flex-col gap-1">
+              <div class="flex items-center justify-between">
+                <span class="font-bold text-xs text-slate-900">Pi RPC · DeepSeek</span>
+                <input type="radio" name="takeover-agent" value="pi" checked class="accent-indigo-600" />
+              </div>
+              <span class="text-xs text-slate-600">deepseek-v4-pro · 余额充足</span>
+              <span class="text-xs text-emerald-700 font-medium">推荐 · 擅长接着补全实现</span>
+            </label>
+            <label class="border-2 border-slate-200 hover:border-slate-400 rounded-xl p-3 cursor-pointer flex flex-col gap-1">
+              <div class="flex items-center justify-between">
+                <span class="font-bold text-xs text-slate-900">Claude Code CLI</span>
+                <input type="radio" name="takeover-agent" value="claude" class="accent-indigo-600" />
+              </div>
+              <span class="text-xs text-slate-600">claude-opus · 可用</span>
+              <span class="text-xs text-slate-500">精准定位并发内存泄漏</span>
+            </label>
+            <label class="border-2 border-slate-200 hover:border-slate-400 rounded-xl p-3 cursor-pointer flex flex-col gap-1">
+              <div class="flex items-center justify-between">
+                <span class="font-bold text-xs text-slate-900">Antigravity CLI</span>
+                <input type="radio" name="takeover-agent" value="agy" class="accent-indigo-600" />
+              </div>
+              <span class="text-xs text-slate-600">Gemini Pro · 可用</span>
+              <span class="text-xs text-slate-500">主 Boss 直接下场接管</span>
+            </label>
+          </div>
+        </div>
+      </div>
+      <div class="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between">
+        <span class="text-xs text-slate-500">worktree: <code class="font-mono-code bg-slate-200/70 px-1.5 py-0.5 rounded">wt/fix-websocket-leak</code>（已有 2 个未提交改动文件）</span>
+        <div class="flex items-center gap-2">
+          <button onclick="closeModal('handoff-modal')" class="px-3.5 py-1.5 rounded-lg text-xs font-medium border border-slate-300 hover:bg-slate-100 cursor-pointer">稍后处理</button>
+          <button onclick="confirmTakeover()" class="px-4 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 text-white hover:bg-indigo-700 cursor-pointer">🚀 一键切换并无缝接管</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== Modal: Illustrated HTML Report Preview ==================== -->
+  <div id="report-modal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
+    <div class="bg-white text-slate-900 rounded-2xl border-2 border-slate-900 shadow-2xl max-w-4xl w-full overflow-hidden flex flex-col max-h-[88vh]">
+      <div class="px-5 py-3.5 bg-emerald-50 border-b-2 border-slate-900 flex items-center justify-between shrink-0">
+        <div class="flex items-center gap-2.5">
+          <span class="px-2 py-0.5 rounded-md bg-emerald-600 text-white text-xs font-bold">验收通过 · HTML 交付报告</span>
+          <span class="font-bold text-sm" id="report-title">report-docs-api-audit.html</span>
+        </div>
+        <div class="flex items-center gap-2">
+          <span class="text-xs text-emerald-800 bg-emerald-100 px-2 py-1 rounded-md font-medium">可导出单文件离线 HTML</span>
+          <button onclick="closeModal('report-modal')" class="w-7 h-7 rounded-lg hover:bg-emerald-200 font-bold cursor-pointer">✕</button>
+        </div>
+      </div>
+      <div class="p-6 overflow-y-auto space-y-5 bg-slate-50/70">
+        <!-- KPI Summary -->
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div class="bg-white p-3.5 rounded-xl border border-slate-200">
+            <div class="text-xs text-slate-500">改动文件数</div>
+            <div class="text-xl font-extrabold text-slate-900 mt-1">5 files</div>
+            <div class="text-xs text-emerald-600 font-mono-code mt-0.5">+186 / -42 lines</div>
+          </div>
+          <div class="bg-white p-3.5 rounded-xl border border-slate-200">
+            <div class="text-xs text-slate-500">协作 Agent 编队</div>
+            <div class="text-xl font-extrabold text-indigo-600 mt-1">3 Agents</div>
+            <div class="text-xs text-slate-500 mt-0.5">Gemini → Pi → Claude</div>
+          </div>
+          <div class="bg-white p-3.5 rounded-xl border border-slate-200">
+            <div class="text-xs text-slate-500">自动化测试门禁</div>
+            <div class="text-xl font-extrabold text-emerald-600 mt-1">24 / 24 ✅</div>
+            <div class="text-xs text-slate-500 mt-0.5">typecheck + vitest</div>
+          </div>
+          <div class="bg-white p-3.5 rounded-xl border border-slate-200">
+            <div class="text-xs text-slate-500">Review 结论</div>
+            <div class="text-xl font-extrabold text-emerald-600 mt-1">PASS (9.4)</div>
+            <div class="text-xs text-slate-500 mt-0.5">1 轮返工后零高危项</div>
+          </div>
+        </div>
+
+        <!-- Visual Architecture Diagram -->
+        <div class="bg-white p-4 rounded-xl border border-slate-200">
+          <div class="text-xs font-bold text-slate-700 mb-3 flex items-center justify-between">
+            <span>🗺️ 本次改动调用链与模块影响图（自动生成 SVG）</span>
+            <span class="text-slate-400 font-normal">蓝色 = 修改模块 · 绿色 = 新增保护层</span>
+          </div>
+          <svg viewBox="0 0 760 150" class="w-full h-auto bg-slate-50 rounded-lg border border-slate-200">
+            <defs>
+              <marker id="arrow-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+              </marker>
+            </defs>
+            <rect x="20" y="45" width="145" height="58" rx="10" fill="#EFF6FF" stroke="#3B82F6" stroke-width="2"/>
+            <text x="92" y="70" text-anchor="middle" font-size="12" font-weight="700" fill="#1E3A8A">HTTP Gateway</text>
+            <text x="92" y="89" text-anchor="middle" font-size="12" fill="#3B82F6">+28 / -6 行</text>
+
+            <line x1="165" y1="74" x2="215" y2="74" stroke="#475569" stroke-width="2" marker-end="url(#arrow-r)"/>
+
+            <rect x="220" y="38" width="175" height="72" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="2.5"/>
+            <text x="307" y="64" text-anchor="middle" font-size="12" font-weight="700" fill="#065F46">TokenRateLimiter (新增)</text>
+            <text x="307" y="83" text-anchor="middle" font-size="12" fill="#047857">滑动窗口 + 并发锁</text>
+            <text x="307" y="100" text-anchor="middle" font-size="12" fill="#059669">+94 行 · 含 8 个单测</text>
+
+            <line x1="395" y1="74" x2="445" y2="74" stroke="#475569" stroke-width="2" marker-end="url(#arrow-r)"/>
+
+            <rect x="450" y="45" width="145" height="58" rx="10" fill="#EFF6FF" stroke="#3B82F6" stroke-width="2"/>
+            <text x="522" y="70" text-anchor="middle" font-size="12" font-weight="700" fill="#1E3A8A">AuditLogger</text>
+            <text x="522" y="89" text-anchor="middle" font-size="12" fill="#3B82F6">+41 / -18 行</text>
+
+            <line x1="595" y1="74" x2="635" y2="74" stroke="#475569" stroke-width="2" marker-end="url(#arrow-r)"/>
+
+            <rect x="640" y="45" width="100" height="58" rx="10" fill="#F8FAFC" stroke="#64748B" stroke-width="2" stroke-dasharray="4 3"/>
+            <text x="690" y="71" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">SQLite DB</text>
+            <text x="690" y="89" text-anchor="middle" font-size="12" fill="#64748B">无 Schema 改动</text>
+          </svg>
+        </div>
+
+        <!-- Plain Language Explanation + Diff -->
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div class="bg-white p-4 rounded-xl border border-slate-200 space-y-2.5">
+            <div class="text-xs font-bold text-slate-700">📝 核心改动解读（Boss &amp; Reviewer 汇总）</div>
+            <ul class="text-xs text-slate-600 space-y-2 list-disc pl-4 leading-relaxed">
+              <li><strong class="text-slate-900">消除并发竞态：</strong>将原先非原子的计数器替换为带 TTL 的滑动窗口令牌桶，防止突发流量击穿下游。</li>
+              <li><strong class="text-slate-900">审阅拦截的隐患：</strong>Reviewer (Claude) 在第 1 轮发现异常分支未释放锁，已打回给 Pi 在 <code class="font-mono-code bg-slate-100 px-1 rounded">finally</code> 块补齐释放逻辑并补充负向测试。</li>
+              <li><strong class="text-slate-900">兼容性：</strong>所有对外响应头与错误码保持向后兼容，无 Breaking Change。</li>
+            </ul>
+          </div>
+          <div class="bg-slate-900 text-slate-100 p-4 rounded-xl font-mono-code text-xs leading-relaxed overflow-x-auto">
+            <div class="text-slate-400 mb-2">src/middleware/tokenLimiter.ts</div>
+            <div class="diff-hunk-dark px-2 py-0.5 rounded">@@ -18,6 +18,14 @@ export async function acquireSlot(key: string) {</div>
+            <div class="diff-del-dark px-2">-  const count = await cache.get(key) ?? 0;</div>
+            <div class="diff-del-dark px-2">-  if (count >= MAX_RPM) throw new RateLimitError();</div>
+            <div class="diff-add-dark px-2">+  const release = await mutex.acquire(key);</div>
+            <div class="diff-add-dark px-2">+  try {</div>
+            <div class="diff-add-dark px-2">+    const win = slidingWindow.consume(key, Date.now());</div>
+            <div class="diff-add-dark px-2">+    if (!win.allowed) throw new RateLimitError(win.retryAfterMs);</div>
+            <div class="diff-add-dark px-2">+  } finally {</div>
+            <div class="diff-add-dark px-2">+    release(); // Reviewer 要求补充防死锁释放</div>
+            <div class="diff-add-dark px-2">+  }</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== Modal: Role & Engine Config ==================== -->
+  <div id="config-modal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/55 p-4 backdrop-blur-xs">
+    <div class="bg-white text-slate-900 rounded-2xl border-2 border-slate-900 shadow-2xl max-w-lg w-full overflow-hidden">
+      <div class="px-5 py-3.5 bg-indigo-50 border-b-2 border-slate-900 flex items-center justify-between">
+        <div class="font-bold text-sm">⚙️ 任务前 Agent 编队配置（支持按任务独立覆盖）</div>
+        <button onclick="closeModal('config-modal')" class="w-7 h-7 rounded-lg hover:bg-indigo-200 font-bold cursor-pointer">✕</button>
+      </div>
+      <div class="p-5 space-y-3.5 text-xs">
+        <div class="p-3 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
+          <div>
+            <div class="font-bold text-slate-900">👑 主 Agent（老板 / Planner）</div>
+            <div class="text-slate-500">负责调研代码、制定 DAG 计划、动态派发子任务</div>
+          </div>
+          <select class="border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white font-medium">
+            <option selected>Antigravity · Gemini Pro</option>
+            <option>Claude Code · Opus</option>
+            <option>Codex CLI · GPT-5</option>
+          </select>
+        </div>
+        <div class="p-3 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
+          <div>
+            <div class="font-bold text-slate-900">🛠️ 编码 Worker 池（按复杂度唤醒 1~N 个）</div>
+            <div class="text-slate-500">每个 Worker 独占子切片，支持并行执行</div>
+          </div>
+          <select class="border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white font-medium">
+            <option selected>Codex + Pi (DeepSeek) 混编</option>
+            <option>全部用 Codex CLI</option>
+            <option>全部用 Pi RPC</option>
+          </select>
+        </div>
+        <div class="p-3 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
+          <div>
+            <div class="font-bold text-slate-900">🔍 验收 Reviewer Agent</div>
+            <div class="text-slate-500">独立审查 git diff 与测试覆盖，通过后生成 HTML 报告</div>
+          </div>
+          <select class="border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white font-medium">
+            <option selected>Claude Code · 找 Bug 专精</option>
+            <option>Codex Exec Review</option>
+            <option>Antigravity · Gemini Pro</option>
+          </select>
+        </div>
+        <div class="p-3 rounded-xl border border-amber-200 bg-amber-50 flex items-center justify-between gap-3">
+          <div>
+            <div class="font-bold text-amber-900">🔄 额度耗尽自动备选策略</div>
+            <div class="text-amber-700">检测到 429 / Quota 时冻结现场并提示一键换人</div>
+          </div>
+          <span class="px-2 py-1 rounded bg-amber-200 text-amber-900 font-bold">已开启</span>
+        </div>
+      </div>
+      <div class="px-5 py-3 bg-slate-50 border-t border-slate-200 flex justify-end">
+        <button onclick="closeModal('config-modal')" class="px-4 py-1.5 rounded-lg text-xs font-bold bg-slate-900 text-white hover:bg-slate-800 cursor-pointer">保存配置</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // ==================== Handcrafted SVG Avatars ====================
+    function avatarSVG(role, status = 'working', size = 40) {
+      // Cute stylized cartoon/pixel character faces per role
+      const palette = {
+        boss: { bg: '#E0E7FF', hat: '#4F46E5', skin: '#FFE0C2', accent: '#F59E0B', badge: '👑' },
+        codex: { bg: '#DCFCE7', hat: '#15803D', skin: '#FFD9B3', accent: '#10B981', badge: '⚡' },
+        pi: { bg: '#FEF3C7', hat: '#D97706', skin: '#FFE4C4', accent: '#F97316', badge: 'π' },
+        reviewer: { bg: '#FFE4E6', hat: '#BE123C', skin: '#FDE2CC', accent: '#E11D48', badge: '🔍' },
+      }[role] || { bg: '#E2E8F0', hat: '#475569', skin: '#FFE0C2', accent: '#64748B', badge: '🤖' };
+
+      const animClass = status === 'working' ? 'anim-bob' : '';
+      const sweat = status === 'quota'
+        ? `<path d="M36 15 C38 19 39 22 36 24 C33 22 34 19 36 15 Z" fill="#38BDF8" stroke="#0284C7" stroke-width="1.2"/>`
+        : '';
+      const eyes = status === 'quota'
+        ? `<path d="M16 24 L20 26 L16 28" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round"/>
+           <path d="M32 24 L28 26 L32 28" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round"/>`
+        : status === 'done'
+        ? `<path d="M16 26 Q18 23 20 26" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round"/>
+           <path d="M28 26 Q30 23 32 26" fill="none" stroke="#1E293B" stroke-width="2" stroke-linecap="round"/>`
+        : `<circle cx="18" cy="25" r="2.2" fill="#1E293B"/><circle cx="30" cy="25" r="2.2" fill="#1E293B"/>`;
+
+      const accessory = role === 'boss'
+        ? `<polygon points="14,13 18,6 24,11 30,6 34,13" fill="#FBBF24" stroke="#1E293B" stroke-width="1.6" stroke-linejoin="round"/>`
+        : role === 'reviewer'
+        ? `<circle cx="30" cy="25" r="5" fill="rgba(255,255,255,0.45)" stroke="#1E293B" stroke-width="1.6"/><line x1="34" y1="29" x2="38" y2="33" stroke="#1E293B" stroke-width="2" stroke-linecap="round"/>`
+        : `<rect x="13" y="10" width="22" height="7" rx="3" fill="${palette.hat}" stroke="#1E293B" stroke-width="1.6"/>`;
+
+      const mouth = status === 'quota'
+        ? `<ellipse cx="24" cy="32" rx="3" ry="2.2" fill="#EF4444" stroke="#1E293B" stroke-width="1.2"/>`
+        : `<path d="M20 31 Q24 34.5 28 31" fill="none" stroke="#1E293B" stroke-width="1.8" stroke-linecap="round"/>`;
+
+      return `
+        <svg width="${size}" height="${size}" viewBox="0 0 48 48" class="${animClass} shrink-0">
+          <rect x="2" y="2" width="44" height="44" rx="12" fill="${palette.bg}" stroke="#1E293B" stroke-width="2"/>
+          <rect x="12" y="15" width="24" height="22" rx="9" fill="${palette.skin}" stroke="#1E293B" stroke-width="1.8"/>
+          ${accessory}
+          ${eyes}
+          ${mouth}
+          <circle cx="15" cy="29" r="1.8" fill="#FDA4AF" opacity="0.65"/>
+          <circle cx="33" cy="29" r="1.8" fill="#FDA4AF" opacity="0.65"/>
+          ${sweat}
+        </svg>
+      `;
+    }
+
+    // ==================== Shared Rich Mock Data ====================
+    const state = {
+      activeProto: 'pixel', // 'pixel' | 'cartoon' | 'cockpit'
+      activeTaskId: 'task-1',
+      selectedNodeId: 'n-coder1',
+      rightTab: 'diff', // 'sse' | 'diff'
+      selectedFileIdx: 0,
+      tasks: [
+        {
+          id: 'task-1',
+          name: 'OAuth 令牌自动续期',
+          branch: 'wt/feat-oauth-refresh',
+          type: 'Coding',
+          status: 'running',
+          statusLabel: '编码中 (2/4)',
+          boss: 'Antigravity · Gemini Pro',
+          summary: 'Boss 已拆解为 2 个并行子任务，Codex 正在改后端续期锁，Pi 正在补前端拦截器。',
+          nodes: [
+            {
+              id: 'n-boss', role: 'boss', agent: 'Gemini Pro (AGY)', title: 'Boss 制定 Plan & 拆解',
+              status: 'done', duration: '18s', filesTouched: 0,
+              bubble: '计划已拆为 2 路并行！',
+              sse: [
+                { t: '15:40:02', kind: 'step', text: '扫描仓库结构，已读取 auth/session.ts 等 6 个核心文件' },
+                { t: '15:40:11', kind: 'think', text: '判断：刷新并发请求需在后端加单飞锁（singleflight），前端 axios 需队列挂起 401 重试。两者文件零重叠，可并行派发。' },
+                { t: '15:40:19', kind: 'done', text: '输出结构化 Plan（含 2 个并行切片 + 6 条验收断言），唤醒 Codex 与 Pi。' }
+              ]
+            },
+            {
+              id: 'n-coder1', role: 'codex', agent: 'Codex · GPT-5.3', title: 'Coder-1: 后端 Singleflight 续期',
+              status: 'working', duration: '42s', filesTouched: 2,
+              bubble: '正在写 tokenRefresher.ts (+48/-9)',
+              sse: [
+                { t: '15:40:22', kind: 'step', text: '已进入隔离工作树 wt/feat-oauth-refresh，读取既有认证单测' },
+                { t: '15:40:38', kind: 'tool', text: 'edit_file -> src/auth/tokenRefresher.ts (+48 / -9)' },
+                { t: '15:40:51', kind: 'tool', text: 'run_command -> pnpm test src/auth/tokenRefresher.test.ts (运行中...)' }
+              ]
+            },
+            {
+              id: 'n-coder2', role: 'pi', agent: 'Pi · DeepSeek-V4', title: 'Coder-2: 前端 401 重试队列',
+              status: 'working', duration: '35s', filesTouched: 1,
+              bubble: '正在补充并发 401 负向测试...',
+              sse: [
+                { t: '15:40:23', kind: 'step', text: '通过 pi --mode rpc 接入切片 Brief，定位 src/web/httpClient.ts' },
+                { t: '15:40:44', kind: 'tool', text: 'edit_file -> src/web/httpClient.ts (+31 / -4)' },
+                { t: '15:40:55', kind: 'think', text: '检测到 refresh 自身返回 401 时必须清空队列并跳转登录，避免死循环。' }
+              ]
+            },
+            {
+              id: 'n-review', role: 'reviewer', agent: 'Claude · Opus', title: 'Reviewer 找 Bug & 生成报告',
+              status: 'pending', duration: '--', filesTouched: 0,
+              bubble: '等待 2 个编码节点完工',
+              sse: [
+                { t: '--:--:--', kind: 'wait', text: '等待上游节点 Coder-1 与 Coder-2 全部完成后自动唤醒审阅 git diff。' }
+              ]
+            }
+          ],
+          diffs: [
+            {
+              file: 'src/auth/tokenRefresher.ts', adds: 48, dels: 9, owner: 'Codex · GPT-5.3',
+              lines: [
+                { type: 'hunk', text: '@@ -24,9 +24,18 @@ export class TokenRefresher {' },
+                { type: 'ctx', text: '  private inflight = new Map<string, Promise<TokenPair>>();' },
+                { type: 'del', text: '-  async refresh(userId: string) {' },
+                { type: 'del', text: '-    return this.oauthClient.exchangeRefreshToken(userId);' },
+                { type: 'add', text: '+  async refresh(userId: string): Promise<TokenPair> {' },
+                { type: 'add', text: '+    const existing = this.inflight.get(userId);' },
+                { type: 'add', text: '+    if (existing) return existing; // 并发单飞锁，避免重复刷爆令牌' },
+                { type: 'add', text: '+    const job = this.oauthClient.exchangeRefreshToken(userId)' },
+                { type: 'add', text: '+      .finally(() => this.inflight.delete(userId));' },
+                { type: 'add', text: '+    this.inflight.set(userId, job);' },
+                { type: 'add', text: '+    return job;' },
+                { type: 'ctx', text: '  }' }
+              ]
+            },
+            {
+              file: 'src/web/httpClient.ts', adds: 31, dels: 4, owner: 'Pi · DeepSeek-V4',
+              lines: [
+                { type: 'hunk', text: '@@ -62,6 +62,15 @@ api.interceptors.response.use(null, async (err) => {' },
+                { type: 'ctx', text: '  if (err.response?.status === 401 && !err.config._retry) {' },
+                { type: 'del', text: '-    await refreshToken();' },
+                { type: 'add', text: '+    if (isRefreshing) {' },
+                { type: 'add', text: '+      return new Promise((resolve, reject) => pendingQueue.push({ resolve, reject, config: err.config }));' },
+                { type: 'add', text: '+    }' },
+                { type: 'add', text: '+    err.config._retry = true;' },
+                { type: 'add', text: '+    await runRefreshAndFlushQueue();' },
+                { type: 'ctx', text: '  }' }
+              ]
+            }
+          ]
+        },
+        {
+          id: 'task-2',
+          name: '修复 WebSocket 断连泄漏',
+          branch: 'wt/fix-websocket-leak',
+          type: 'Coding',
+          status: 'quota',
+          statusLabel: '⚡ 额度耗尽 · 待接管',
+          boss: 'Antigravity · Gemini Pro',
+          summary: 'Codex 已完成 65% 修复工作，但在写回归测试时触发 429 额度限制，可一键导出上下文切换其他 Agent 接管。',
+          nodes: [
+            {
+              id: 'n2-boss', role: 'boss', agent: 'Gemini Pro (AGY)', title: 'Boss 定位泄漏根因',
+              status: 'done', duration: '24s', filesTouched: 0,
+              bubble: '根因：心跳定时器未清理',
+              sse: [
+                { t: '15:28:10', kind: 'step', text: '分析 heap snapshot 与 wsHub.ts，定位 close 事件漏调 clearInterval' },
+                { t: '15:28:34', kind: 'done', text: '派发修复任务给 Codex CLI' }
+              ]
+            },
+            {
+              id: 'n2-coder', role: 'codex', agent: 'Codex · GPT-5.3', title: 'Coder: 清理定时器 & 补压测',
+              status: 'quota', duration: '1m 12s', filesTouched: 2,
+              bubble: '💦 429 额度用尽！已冻结现场',
+              sse: [
+                { t: '15:28:40', kind: 'tool', text: 'edit_file -> src/ws/wsHub.ts (+22 / -5) 修复 close/error 双路径清理' },
+                { t: '15:29:18', kind: 'tool', text: 'edit_file -> src/ws/wsHub.test.ts (+19 / -0) 写入前 2 个用例' },
+                { t: '15:29:52', kind: 'error', text: '⚠️ HTTP 429 RateLimitExceeded：当前账户 Codex 额度已耗尽。客户端已自动冻结 worktree 并生成 Handoff 上下文快照！' }
+              ]
+            },
+            {
+              id: 'n2-review', role: 'reviewer', agent: 'Claude · Opus', title: 'Reviewer 终审 & HTML 报告',
+              status: 'pending', duration: '--', filesTouched: 0,
+              bubble: '等待接管完成',
+              sse: [
+                { t: '--:--:--', kind: 'wait', text: '待新 Agent 接管补完剩余测试后自动启动审阅。' }
+              ]
+            }
+          ],
+          diffs: [
+            {
+              file: 'src/ws/wsHub.ts', adds: 22, dels: 5, owner: 'Codex (已冻结)',
+              lines: [
+                { type: 'hunk', text: '@@ -88,7 +88,15 @@ socket.on("close", () => {' },
+                { type: 'del', text: '-  clients.delete(clientId);' },
+                { type: 'add', text: '+  const conn = clients.get(clientId);' },
+                { type: 'add', text: '+  if (conn?.heartbeatTimer) {' },
+                { type: 'add', text: '+    clearInterval(conn.heartbeatTimer);' },
+                { type: 'add', text: '+  }' },
+                { type: 'add', text: '+  conn?.abortController.abort();' },
+                { type: 'add', text: '+  clients.delete(clientId);' },
+                { type: 'ctx', text: '});' }
+              ]
+            }
+          ]
+        },
+        {
+          id: 'task-3',
+          name: 'API 限流与审计日志加固',
+          branch: 'wt/feat-rate-audit',
+          type: 'Coding',
+          status: 'done',
+          statusLabel: '✅ 已验收 · 报告就绪',
+          boss: 'Antigravity · Gemini Pro',
+          summary: '全流程已通过 Reviewer 验收（经历 1 轮自动打回修复死锁），已生成图文并茂的离线 HTML 改动报告。',
+          nodes: [
+            {
+              id: 'n3-boss', role: 'boss', agent: 'Gemini Pro (AGY)', title: 'Boss 架构设计',
+              status: 'done', duration: '15s', filesTouched: 0,
+              bubble: '方案设计完成！',
+              sse: [{ t: '14:50:12', kind: 'done', text: '制定滑动窗口限流与审计日志契约，派发 Pi 实施。' }]
+            },
+            {
+              id: 'n3-coder', role: 'pi', agent: 'Pi · DeepSeek-V4', title: 'Coder: 实现限流与测试',
+              status: 'done', duration: '58s', filesTouched: 5,
+              bubble: '24/24 测试全部变绿！',
+              sse: [
+                { t: '14:51:04', kind: 'tool', text: '新增 src/middleware/tokenLimiter.ts (+94 行) 及 8 个边界单测' },
+                { t: '14:52:10', kind: 'done', text: '按 Reviewer 意见在 finally 中补齐 mutex.release()，全量测试通过。' }
+              ]
+            },
+            {
+              id: 'n3-review', role: 'reviewer', agent: 'Claude · Opus', title: 'Reviewer 验收 & 报告输出',
+              status: 'done', duration: '21s', filesTouched: 0,
+              bubble: 'PASS! 图文报告已生成',
+              sse: [
+                { t: '14:51:30', kind: 'error', text: '第 1 轮审阅打回：异常分支未释放锁，可能导致单 key 死锁。' },
+                { t: '14:52:31', kind: 'done', text: '第 2 轮复审通过（9.4/10），已输出 report-docs-api-audit.html！' }
+              ]
+            }
+          ],
+          diffs: [
+            {
+              file: 'src/middleware/tokenLimiter.ts', adds: 94, dels: 0, owner: 'Pi · DeepSeek-V4',
+              lines: [
+                { type: 'hunk', text: '@@ -0,0 +1,12 @@ 新建文件' },
+                { type: 'add', text: '+export async function acquireSlot(key: string) {' },
+                { type: 'add', text: '+  const release = await mutex.acquire(key);' },
+                { type: 'add', text: '+  try {' },
+                { type: 'add', text: '+    const win = slidingWindow.consume(key, Date.now());' },
+                { type: 'add', text: '+    if (!win.allowed) throw new RateLimitError(win.retryAfterMs);' },
+                { type: 'add', text: '+  } finally {' },
+                { type: 'add', text: '+    release();' },
+                { type: 'add', text: '+  }' },
+                { type: 'add', text: '+}' }
+              ]
+            }
+          ]
+        }
+      ]
+    };
+
+    const protoMeta = {
+      pixel: {
+        title: '方案 A：像素办公室 · 上舞台下工位（致敬 Munder Difflin）',
+        pros: '优点：最具卡通/办公室陪伴感与趣味性，顶部工位一眼看懂谁在忙/谁冒汗，底部保留高效节点流 + 实时 Diff 分屏。',
+        hint: '试试点击左侧「修复 WebSocket 断连泄漏」体验额度告急接管，或点击「API 限流加固」打开图文 HTML 报告！'
+      },
+      cartoon: {
+        title: '方案 B：卡通节点工坊 · DAG 画布为中心（现代扁平卡通风）',
+        pros: '优点：并行拆解的依赖关系（Boss ➔ 多 Worker 并行 ➔ Reviewer）一目了然，卡通角色直接坐在节点上，点哪个节点右侧同步联动 SSE 与 Diff。',
+        hint: '试试点击画布上不同的节点卡片（Boss / Coder-1 / Coder-2 / Reviewer）观察右侧检视器实时联动！'
+      },
+      cockpit: {
+        title: '方案 C：暗黑潮玩 · 工程驾驶舱（高密度 Diff 优先）',
+        pros: '优点：70% 中央视野直接留给实时代码 Diff，暗色护眼适合长时间重度 Coding，用高饱和潮玩角色头像和横向步骤条兼顾多 Agent 协同感。',
+        hint: '试试点击顶部横向节点条切换不同 Agent 视角，或点击右上角“模拟实时 SSE/Diff”看实时增量效果！'
+      }
+    };
+
+    // ==================== Helpers ====================
+    function getTask() {
+      return state.tasks.find(t => t.id === state.activeTaskId) || state.tasks[0];
+    }
+    function getNode(task) {
+      return task.nodes.find(n => n.id === state.selectedNodeId) || task.nodes[0];
+    }
+    function selectTask(id) {
+      state.activeTaskId = id;
+      const task = getTask();
+      const interesting = task.nodes.find(n => n.status === 'quota' || n.status === 'working') || task.nodes[task.nodes.length - 1];
+      state.selectedNodeId = interesting.id;
+      state.selectedFileIdx = 0;
+      render();
+    }
+    function selectNode(nodeId) {
+      state.selectedNodeId = nodeId;
+      render();
+    }
+    function setRightTab(tab) {
+      state.rightTab = tab;
+      render();
+    }
+    function selectFile(idx) {
+      state.selectedFileIdx = idx;
+      render();
+    }
+
+    function statusBadgeHTML(status, dark = false) {
+      if (status === 'working') return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold ${dark ? 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/40' : 'bg-indigo-100 text-indigo-800 border border-indigo-300'}"><span class="w-1.5 h-1.5 rounded-full bg-indigo-500 anim-pulse"></span>执行中</span>`;
+      if (status === 'done') return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold ${dark ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : 'bg-emerald-100 text-emerald-800 border border-emerald-300'}">✅ 完成</span>`;
+      if (status === 'quota') return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold ${dark ? 'bg-amber-500/20 text-amber-300 border border-amber-500/50' : 'bg-amber-100 text-amber-900 border border-amber-400'}">⚡ 额度告急</span>`;
+      return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium ${dark ? 'bg-slate-700/60 text-slate-400' : 'bg-slate-100 text-slate-500'}">⏳ 待唤醒</span>`;
+    }
+
+    function renderDiffLines(diff, dark = false) {
+      if (!diff) return `<div class="p-4 text-xs opacity-60">暂无代码改动</div>`;
+      return diff.lines.map(l => {
+        const cls = l.type === 'add' ? (dark ? 'diff-add-dark' : 'diff-add-light')
+                  : l.type === 'del' ? (dark ? 'diff-del-dark' : 'diff-del-light')
+                  : l.type === 'hunk' ? (dark ? 'diff-hunk-dark font-semibold' : 'diff-hunk-light font-semibold')
+                  : (dark ? 'text-slate-300' : 'text-slate-700');
+        return `<div class="px-3 py-0.5 font-mono-code text-xs whitespace-pre overflow-x-auto ${cls}">${escapeHTML(l.text)}</div>`;
+      }).join('');
+    }
+
+    function renderSSEItems(node, dark = false) {
+      const kindMap = {
+        step: { icon: '🧭', label: '步骤', color: dark ? 'text-sky-300' : 'text-sky-700' },
+        think: { icon: '💡', label: '思考摘要', color: dark ? 'text-purple-300' : 'text-purple-700' },
+        tool: { icon: '🔧', label: '工具调用', color: dark ? 'text-emerald-300' : 'text-emerald-700' },
+        done: { icon: '🎉', label: '里程碑', color: dark ? 'text-emerald-300' : 'text-emerald-700' },
+        error: { icon: '🚨', label: '告警', color: dark ? 'text-amber-300' : 'text-red-700' },
+        wait: { icon: '⏳', label: '排队', color: dark ? 'text-slate-400' : 'text-slate-500' }
+      };
+      return node.sse.map(ev => {
+        const meta = kindMap[ev.kind] || kindMap.step;
+        return `
+          <div class="p-2.5 rounded-lg text-xs border ${dark ? 'bg-[#1D2430] border-[#2A3344]' : 'bg-white/90 border-slate-200'} space-y-1">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-bold ${meta.color}">${meta.icon} ${meta.label}</span>
+              <span class="font-mono-code opacity-55">${ev.t}</span>
+            </div>
+            <div class="leading-relaxed ${dark ? 'text-slate-200' : 'text-slate-700'}">${escapeHTML(ev.text)}</div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function escapeHTML(str) {
+      return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    // ==================== Render Prototype A: Pixel Office ====================
+    function renderPixelOffice() {
+      const task = getTask();
+      const node = getNode(task);
+      const diff = task.diffs[state.selectedFileIdx] || task.diffs[0];
+
+      return `
+        <div class="theme-pixel flex-1 flex flex-col lg:flex-row min-h-[700px]">
+          <!-- Left: Parallel Tasks Column -->
+          <aside class="w-full lg:w-64 shrink-0 border-b-2 lg:border-b-0 lg:border-r-2 border-[#3B2D26] bg-[#EAE1D3] p-3 flex flex-col gap-2.5">
+            <div class="flex items-center justify-between pb-2 border-b-2 border-[#3B2D26]/20">
+              <span class="font-extrabold text-xs tracking-wide uppercase text-[#7A1E2C]">📋 并行任务工单 (${state.tasks.length})</span>
+              <button onclick="openConfigModal()" class="px-btn bg-[#F4C95D] text-[#2C211B] px-2 py-0.5 text-xs font-bold">+ 新任务</button>
+            </div>
+            <div class="flex lg:flex-col gap-2 overflow-x-auto lg:overflow-visible pb-1">
+              ${state.tasks.map(t => `
+                <button onclick="selectTask('${t.id}')" class="text-left p-2.5 rounded-md border-2 transition cursor-pointer min-w-[210px] lg:min-w-0 ${t.id === task.id ? 'bg-[#FFFDF8] border-[#3B2D26] shadow-[3px_3px_0px_#3B2D26]' : 'bg-[#F4EFE6]/70 border-[#3B2D26]/35 hover:bg-[#FFFDF8]'}">
+                  <div class="flex items-center justify-between gap-1">
+                    <span class="font-bold text-xs truncate">${t.name}</span>
+                    ${t.status === 'quota' ? '<span class="w-2.5 h-2.5 rounded-full bg-red-600 anim-pulse shrink-0"></span>' : ''}
+                  </div>
+                  <div class="font-mono-code text-xs text-[#78695E] truncate mt-0.5">${t.branch}</div>
+                  <div class="mt-2 flex items-center justify-between">
+                    <span class="text-xs font-semibold ${t.status === 'quota' ? 'text-red-700' : t.status === 'done' ? 'text-emerald-700' : 'text-[#7A1E2C]'}">${t.statusLabel}</span>
+                    <div class="flex -space-x-1.5">
+                      ${t.nodes.slice(0,3).map(n => `<div class="w-5 h-5 rounded-full border border-[#3B2D26] bg-white overflow-hidden">${avatarSVG(n.role, 'idle', 20)}</div>`).join('')}
+                    </div>
+                  </div>
+                </button>
+              `).join('')}
+            </div>
+
+            <div class="mt-auto hidden lg:block px-card p-2.5 bg-[#FFFDF8] text-xs space-y-1">
+              <div class="font-bold text-[#7A1E2C]">🏠 隔离模式已就绪</div>
+              <div class="text-[#78695E] leading-relaxed">每个任务独占一个 <code class="font-mono-code bg-[#EAE1D3] px-1 rounded">git worktree</code>，切换任务零冲突。</div>
+            </div>
+          </aside>
+
+          <!-- Main Area: Top Pixel Office Floor + Bottom Split -->
+          <section class="flex-1 flex flex-col min-w-0">
+            <!-- Top Header Bar -->
+            <div class="px-4 py-2.5 bg-[#7A1E2C] text-[#FFFDF8] border-b-2 border-[#3B2D26] flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2.5 min-w-0">
+                <span class="px-2 py-0.5 rounded bg-[#F4C95D] text-[#2C211B] font-extrabold text-xs">BOSS: ${task.boss}</span>
+                <span class="font-bold text-sm truncate">${task.name}</span>
+                <span class="font-mono-code text-xs opacity-80 hidden sm:inline">${task.branch}</span>
+              </div>
+              <div class="flex items-center gap-2">
+                ${task.status === 'quota' ? `<button onclick="openHandoffModal()" class="px-btn bg-[#F4C95D] text-[#2C211B] px-3 py-1 text-xs font-extrabold">⚡ 额度告急 · 一键换人接管</button>` : ''}
+                ${task.status === 'done' ? `<button onclick="openReportModal()" class="px-btn bg-[#2F7D4E] text-white px-3 py-1 text-xs font-extrabold">📄 查看图文 HTML 验收报告</button>` : ''}
+              </div>
+            </div>
+
+            <!-- Top Virtual Pixel Office Floor -->
+            <div class="office-floor-grid border-b-2 border-[#3B2D26] p-4">
+              <div class="flex items-center justify-between mb-3">
+                <div class="text-xs font-extrabold uppercase tracking-wider text-[#3B2D26] bg-[#FFFDF8] px-2.5 py-1 rounded border-2 border-[#3B2D26]">
+                  🏢 当前任务像素办公室（点击任意工位查看该 Agent 节点流）
+                </div>
+                <span class="text-xs text-[#5A4B42] font-medium hidden md:inline">${task.summary}</span>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+                ${task.nodes.map((n, idx) => {
+                  const isSel = n.id === node.id;
+                  return `
+                    <div onclick="selectNode('${n.id}')" class="px-card p-3 cursor-pointer transition relative ${isSel ? 'ring-3 ring-[#7A1E2C] -translate-y-0.5' : 'opacity-95 hover:-translate-y-0.5'}">
+                      <div class="flex items-start justify-between gap-2">
+                        <div class="flex items-center gap-2.5">
+                          ${avatarSVG(n.role, n.status, 44)}
+                          <div class="min-w-0">
+                            <div class="text-xs font-extrabold truncate">${n.agent}</div>
+                            <div class="text-xs text-[#78695E] truncate">${n.title}</div>
+                          </div>
+                        </div>
+                        <span class="font-mono-code text-xs px-1.5 py-0.5 rounded bg-[#EAE1D3] font-bold">#${idx+1}</span>
+                      </div>
+                      <!-- Speech Bubble -->
+                      <div class="mt-2.5 px-2.5 py-1.5 rounded-md border border-[#3B2D26]/40 text-xs ${n.status === 'quota' ? 'bg-amber-100 text-amber-950 font-bold' : 'bg-[#F4EFE6] text-[#2C211B]'}">
+                        💬 ${n.bubble}
+                      </div>
+                      <div class="mt-2 flex items-center justify-between text-xs">
+                        ${statusBadgeHTML(n.status)}
+                        <span class="font-mono-code text-[#78695E]">⏱ ${n.duration}</span>
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+
+            <!-- Bottom Split: Left Node SSE Stream | Right Live Diff -->
+            <div class="flex-1 grid grid-cols-1 xl:grid-cols-12 min-h-[360px]">
+              <!-- Left: Filtered SSE Stream for Selected Node -->
+              <div class="xl:col-span-5 border-b-2 xl:border-b-0 xl:border-r-2 border-[#3B2D26] p-4 flex flex-col gap-3 bg-[#F4EFE6]">
+                <div class="flex items-center justify-between">
+                  <div class="font-extrabold text-xs text-[#7A1E2C]">📡 节点过程流 (适量折叠 SSE) · ${node.title}</div>
+                  ${node.status === 'quota' ? `<button onclick="openHandoffModal()" class="text-xs font-bold text-red-700 underline cursor-pointer">导出上下文并接管 →</button>` : ''}
+                </div>
+                <div class="space-y-2 overflow-y-auto max-h-[320px] pr-1">
+                  ${renderSSEItems(node, false)}
+                </div>
+                <div class="mt-auto pt-2 flex gap-2">
+                  <input type="text" placeholder="给当前 Agent 或老板发一句微调指令..." class="flex-1 text-xs px-3 py-2 rounded-md border-2 border-[#3B2D26] bg-white focus:outline-none" />
+                  <button onclick="simulateLiveEvent()" class="px-btn bg-[#7A1E2C] text-white px-3 py-1.5 text-xs font-bold">发送</button>
+                </div>
+              </div>
+
+              <!-- Right: Live Code Diff -->
+              <div class="xl:col-span-7 p-4 flex flex-col gap-3 bg-[#FFFDF8]">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="font-extrabold text-xs text-[#2C211B]">📝 实时代码 Diff（自动监听 worktree 改动）</div>
+                  <div class="flex items-center gap-1.5 flex-wrap">
+                    ${task.diffs.map((d, i) => `
+                      <button onclick="selectFile(${i})" class="px-2 py-1 rounded border text-xs font-mono-code cursor-pointer ${i === state.selectedFileIdx ? 'bg-[#2C211B] text-[#F4C95D] border-[#2C211B] font-bold' : 'bg-[#F4EFE6] text-[#2C211B] border-[#3B2D26]/40'}">
+                        ${d.file.split('/').pop()} <span class="text-emerald-500">+${d.adds}</span>/<span class="text-red-400">-${d.dels}</span>
+                      </button>
+                    `).join('')}
+                  </div>
+                </div>
+                <div class="px-card overflow-hidden flex-1 flex flex-col">
+                  <div class="px-3 py-2 bg-[#EAE1D3] border-b-2 border-[#3B2D26] flex items-center justify-between text-xs font-mono-code">
+                    <span class="font-bold">${diff ? diff.file : '-'}</span>
+                    <span class="text-[#78695E]">修改者：${diff ? diff.owner : '-'}</span>
+                  </div>
+                  <div class="py-2 overflow-auto flex-1 bg-white">
+                    ${renderDiffLines(diff, false)}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      `;
+    }
+
+    // ==================== Render Prototype B: Cartoon Flow Studio ====================
+    function renderCartoonStudio() {
+      const task = getTask();
+      const node = getNode(task);
+      const diff = task.diffs[state.selectedFileIdx] || task.diffs[0];
+      const hasParallel = task.nodes.length === 4;
+
+      return `
+        <div class="theme-cartoon flex-1 flex flex-col min-h-[700px]">
+          <!-- Top Browser-like Task Pill Bar -->
+          <div class="px-4 py-2.5 bg-white border-b-2 border-[#23293A] flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2 overflow-x-auto pb-0.5">
+              ${state.tasks.map(t => {
+                const active = t.id === task.id;
+                return `
+                  <button onclick="selectTask('${t.id}')" class="ct-pill px-3.5 py-1.5 text-xs font-bold flex items-center gap-2 cursor-pointer transition whitespace-nowrap ${active ? 'bg-[#5B5CF6] text-white' : 'bg-white text-[#1E2433] hover:bg-slate-50'}">
+                    <span>${t.status === 'quota' ? '⚡' : t.status === 'done' ? '✅' : '🔄'}</span>
+                    <span>${t.name}</span>
+                    <span class="px-1.5 py-0.5 rounded-full text-xs ${active ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-600'}">${t.nodes.filter(n=>n.status==='done').length}/${t.nodes.length}</span>
+                  </button>
+                `;
+              }).join('')}
+              <button onclick="openConfigModal()" class="px-3 py-1.5 rounded-full border-2 border-dashed border-slate-400 text-xs font-bold text-slate-600 hover:border-slate-700 hover:text-slate-900 cursor-pointer whitespace-nowrap">+ 新建并行任务</button>
+            </div>
+
+            <div class="flex items-center gap-2">
+              ${task.status === 'quota' ? `<button onclick="openHandoffModal()" class="ct-pill bg-[#FFB703] text-[#1E2433] px-3.5 py-1.5 text-xs font-extrabold cursor-pointer">⚡ 换 Agent 接管</button>` : ''}
+              ${task.status === 'done' ? `<button onclick="openReportModal()" class="ct-pill bg-[#16A36D] text-white px-3.5 py-1.5 text-xs font-extrabold cursor-pointer">📊 打开图文 HTML 报告</button>` : ''}
+            </div>
+          </div>
+
+          <!-- Body: Left 62% Interactive DAG Canvas | Right 38% Linked Inspector -->
+          <div class="flex-1 grid grid-cols-1 xl:grid-cols-12">
+            <!-- DAG Node Canvas -->
+            <div class="xl:col-span-7 ct-canvas-bg p-5 flex flex-col justify-between border-b-2 xl:border-b-0 xl:border-r-2 border-[#23293A]">
+              <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+                <div>
+                  <div class="text-sm font-extrabold text-[#1E2433]">🗺️ 多 Agent 编排节点画布（DAG）</div>
+                  <div class="text-xs text-[#64708A] mt-0.5">工作树：<code class="font-mono-code bg-white px-1.5 py-0.5 rounded border border-slate-300">${task.branch}</code> · 点击任意节点，右侧联动检视 SSE 与 Diff</div>
+                </div>
+                <span class="px-2.5 py-1 rounded-full bg-white border-2 border-[#23293A] text-xs font-bold">👑 老板：${task.boss}</span>
+              </div>
+
+              <!-- Visual Flow Graph -->
+              <div class="my-auto py-3 space-y-5">
+                <!-- Stage 1: Boss Node -->
+                <div class="flex justify-center">
+                  ${cartoonNodeCard(task.nodes[0], node.id)}
+                </div>
+
+                <!-- Connector Lines -->
+                <div class="flex justify-center">
+                  <svg width="320" height="34" viewBox="0 0 320 34" class="overflow-visible">
+                    ${hasParallel
+                      ? `<path d="M160,0 C160,18 65,14 65,34" fill="none" stroke="#23293A" stroke-width="2.5" stroke-dasharray="5 4"/>
+                         <path d="M160,0 C160,18 255,14 255,34" fill="none" stroke="#23293A" stroke-width="2.5" stroke-dasharray="5 4"/>`
+                      : `<line x1="160" y1="0" x2="160" y2="34" stroke="#23293A" stroke-width="2.5"/>`
+                    }
+                  </svg>
+                </div>
+
+                <!-- Stage 2: 1 or 2 Parallel Workers -->
+                <div class="grid ${hasParallel ? 'grid-cols-1 md:grid-cols-2' : 'grid-cols-1 max-w-sm mx-auto'} gap-4 items-stretch">
+                  ${hasParallel
+                    ? cartoonNodeCard(task.nodes[1], node.id) + cartoonNodeCard(task.nodes[2], node.id)
+                    : cartoonNodeCard(task.nodes[1], node.id)
+                  }
+                </div>
+
+                <!-- Connector Lines to Reviewer -->
+                <div class="flex justify-center">
+                  <svg width="320" height="34" viewBox="0 0 320 34" class="overflow-visible">
+                    ${hasParallel
+                      ? `<path d="M65,0 C65,18 160,14 160,34" fill="none" stroke="#23293A" stroke-width="2.5"/>
+                         <path d="M255,0 C255,18 160,14 160,34" fill="none" stroke="#23293A" stroke-width="2.5"/>`
+                      : `<line x1="160" y1="0" x2="160" y2="34" stroke="#23293A" stroke-width="2.5"/>`
+                    }
+                  </svg>
+                </div>
+
+                <!-- Stage 3: Reviewer & Report Gate -->
+                <div class="flex justify-center">
+                  ${cartoonNodeCard(task.nodes[task.nodes.length - 1], node.id)}
+                </div>
+              </div>
+
+              <!-- Bottom Quick Action Bar on Canvas -->
+              <div class="mt-4 pt-3 border-t border-slate-300/80 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span class="text-slate-600">💡 ${task.summary}</span>
+                <button onclick="openReportModal()" class="text-indigo-700 font-bold hover:underline cursor-pointer">预览最终 HTML 报告样式 →</button>
+              </div>
+            </div>
+
+            <!-- Right Inspector Drawer -->
+            <div class="xl:col-span-5 bg-white p-4 flex flex-col gap-3">
+              <!-- Selected Node Header -->
+              <div class="p-3 rounded-2xl border-2 border-[#23293A] bg-[#F7F8FC] flex items-center justify-between gap-3">
+                <div class="flex items-center gap-3 min-w-0">
+                  ${avatarSVG(node.role, node.status, 46)}
+                  <div class="min-w-0">
+                    <div class="font-extrabold text-sm truncate">${node.title}</div>
+                    <div class="text-xs text-[#64708A]">${node.agent} · 耗时 ${node.duration}</div>
+                  </div>
+                </div>
+                ${statusBadgeHTML(node.status)}
+              </div>
+
+              ${node.status === 'quota' ? `
+                <div class="p-3 rounded-xl border-2 border-amber-500 bg-amber-50 flex items-center justify-between gap-2">
+                  <div class="text-xs text-amber-950 font-semibold">⚠️ 当前节点触发 429 限流，已冻结代码现场！</div>
+                  <button onclick="openHandoffModal()" class="px-3 py-1 rounded-lg bg-amber-500 text-slate-950 text-xs font-extrabold cursor-pointer shrink-0">导出/换人接管</button>
+                </div>
+              ` : ''}
+
+              <!-- Inspector Tabs -->
+              <div class="flex items-center gap-2 border-b-2 border-slate-200 pb-2">
+                <button onclick="setRightTab('sse')" class="px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer ${state.rightTab === 'sse' ? 'bg-[#23293A] text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">📡 适量 SSE 流 (${node.sse.length})</button>
+                <button onclick="setRightTab('diff')" class="px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer ${state.rightTab === 'diff' ? 'bg-[#23293A] text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">📝 实时 Diff (${task.diffs.length} 文件)</button>
+              </div>
+
+              <!-- Inspector Tab Body -->
+              ${state.rightTab === 'sse' ? `
+                <div class="space-y-2.5 flex-1 overflow-y-auto max-h-[420px]">
+                  ${renderSSEItems(node, false)}
+                </div>
+              ` : `
+                <div class="flex-1 flex flex-col gap-2.5 min-h-[340px]">
+                  <div class="flex flex-wrap gap-1.5">
+                    ${task.diffs.map((d, i) => `
+                      <button onclick="selectFile(${i})" class="px-2.5 py-1 rounded-lg text-xs font-mono-code border cursor-pointer ${i === state.selectedFileIdx ? 'bg-indigo-600 text-white border-indigo-600 font-bold' : 'bg-slate-50 text-slate-700 border-slate-300'}">
+                        ${d.file} (+${d.adds}/-${d.dels})
+                      </button>
+                    `).join('')}
+                  </div>
+                  <div class="border-2 border-[#23293A] rounded-xl overflow-hidden flex-1 bg-white">
+                    <div class="px-3 py-1.5 bg-slate-100 border-b border-slate-200 text-xs font-mono-code flex justify-between">
+                      <span class="font-bold">${diff ? diff.file : ''}</span>
+                      <span class="text-slate-500">${diff ? diff.owner : ''}</span>
+                    </div>
+                    <div class="py-2 overflow-auto max-h-[360px]">
+                      ${renderDiffLines(diff, false)}
+                    </div>
+                  </div>
+                </div>
+              `}
+
+              <!-- Bottom Steer Input -->
+              <div class="pt-2 border-t border-slate-200 flex gap-2">
+                <input type="text" placeholder="向 ${node.agent} 补充要求或指示 Boss 调整计划..." class="flex-1 text-xs px-3 py-2 rounded-xl border-2 border-[#23293A] focus:outline-none" />
+                <button onclick="simulateLiveEvent()" class="ct-pill bg-[#5B5CF6] text-white px-4 py-1.5 text-xs font-bold cursor-pointer">发送</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function cartoonNodeCard(n, selectedId) {
+      const isSel = n.id === selectedId;
+      return `
+        <div onclick="selectNode('${n.id}')" class="ct-node p-3.5 cursor-pointer w-full max-w-sm mx-auto ${isSel ? 'ct-node-active' : ''}">
+          <div class="flex items-start justify-between gap-2.5">
+            <div class="flex items-center gap-2.5 min-w-0">
+              ${avatarSVG(n.role, n.status, 42)}
+              <div class="min-w-0">
+                <div class="font-extrabold text-xs text-[#1E2433] truncate">${n.title}</div>
+                <div class="text-xs text-[#64708A] truncate">${n.agent}</div>
+              </div>
+            </div>
+            ${statusBadgeHTML(n.status)}
+          </div>
+          <div class="mt-2.5 px-2.5 py-1.5 rounded-xl text-xs truncate ${n.status === 'quota' ? 'bg-amber-100 text-amber-900 font-bold' : 'bg-slate-100 text-slate-700'}">
+            ${n.bubble}
+          </div>
+          <div class="mt-2 flex items-center justify-between text-xs text-slate-500">
+            <span>📄 涉及 ${n.filesTouched} 个文件</span>
+            <span class="font-mono-code">⏱ ${n.duration}</span>
+          </div>
+        </div>
+      `;
+    }
+
+    // ==================== Render Prototype C: Dark Cyber-Cartoon Cockpit ====================
+    function renderDarkCockpit() {
+      const task = getTask();
+      const node = getNode(task);
+      const diff = task.diffs[state.selectedFileIdx] || task.diffs[0];
+
+      return `
+        <div class="theme-cockpit flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-[700px]">
+          <!-- Left Rail: Tasks + Local Agent Fleet Health -->
+          <aside class="lg:col-span-2 border-b lg:border-b-0 lg:border-r border-[#2A3344] bg-[#12161F] p-3 flex flex-col gap-4">
+            <div>
+              <div class="flex items-center justify-between mb-2">
+                <span class="text-xs font-bold uppercase tracking-wider text-[#8B98B0]">并行任务</span>
+                <button onclick="openConfigModal()" class="text-xs text-indigo-400 hover:text-indigo-300 font-semibold cursor-pointer">+ 新建</button>
+              </div>
+              <div class="space-y-1.5">
+                ${state.tasks.map(t => `
+                  <button onclick="selectTask('${t.id}')" class="w-full text-left p-2.5 rounded-lg border transition cursor-pointer ${t.id === task.id ? 'bg-[#1D2430] border-indigo-500/70' : 'bg-transparent border-transparent hover:bg-[#161B24]'}">
+                    <div class="flex items-center justify-between gap-1">
+                      <span class="text-xs font-semibold text-slate-100 truncate">${t.name}</span>
+                      ${t.status === 'quota' ? '<span class="w-2 h-2 rounded-full bg-amber-400 anim-pulse shrink-0"></span>' : t.status === 'done' ? '<span class="text-emerald-400 text-xs">✓</span>' : '<span class="w-2 h-2 rounded-full bg-indigo-400 anim-pulse shrink-0"></span>'}
+                    </div>
+                    <div class="font-mono-code text-xs text-[#8B98B0] truncate mt-0.5">${t.branch}</div>
+                  </button>
+                `).join('')}
+              </div>
+            </div>
+
+            <div class="pt-3 border-t border-[#2A3344]">
+              <div class="text-xs font-bold uppercase tracking-wider text-[#8B98B0] mb-2">本地 CLI 编队健康度</div>
+              <div class="space-y-2 text-xs">
+                <div class="flex items-center justify-between p-2 rounded-lg bg-[#161B24] border border-[#2A3344]">
+                  <span class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-emerald-400"></span>Antigravity</span>
+                  <span class="text-emerald-400 font-mono-code">OK</span>
+                </div>
+                <div class="flex items-center justify-between p-2 rounded-lg bg-[#161B24] border border-amber-500/50">
+                  <span class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-amber-400 anim-pulse"></span>Codex CLI</span>
+                  <span class="text-amber-400 font-mono-code">429</span>
+                </div>
+                <div class="flex items-center justify-between p-2 rounded-lg bg-[#161B24] border border-[#2A3344]">
+                  <span class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-emerald-400"></span>Pi RPC</span>
+                  <span class="text-emerald-400 font-mono-code">OK</span>
+                </div>
+                <div class="flex items-center justify-between p-2 rounded-lg bg-[#161B24] border border-[#2A3344]">
+                  <span class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-emerald-400"></span>Claude CLI</span>
+                  <span class="text-emerald-400 font-mono-code">OK</span>
+                </div>
+              </div>
+            </div>
+          </aside>
+
+          <!-- Center Main: Compact Node Stepper + Maximized Live Code Diff -->
+          <section class="lg:col-span-6 p-4 flex flex-col gap-3 min-w-0 border-b lg:border-b-0 lg:border-r border-[#2A3344]">
+            <!-- Task Bar -->
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div class="font-bold text-sm text-white flex items-center gap-2">
+                  <span>${task.name}</span>
+                  <span class="font-mono-code text-xs px-2 py-0.5 rounded bg-[#1D2430] text-indigo-300 border border-[#2A3344]">${task.branch}</span>
+                </div>
+              </div>
+              <div class="flex items-center gap-2">
+                ${task.status === 'quota' ? `<button onclick="openHandoffModal()" class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold cursor-pointer">⚡ 导出上下文 / 接管</button>` : ''}
+                ${task.status === 'done' ? `<button onclick="openReportModal()" class="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-extrabold cursor-pointer">📊 HTML 验收报告</button>` : ''}
+              </div>
+            </div>
+
+            <!-- Horizontal Stepper Nodes with Toy Avatars -->
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              ${task.nodes.map(n => {
+                const isSel = n.id === node.id;
+                return `
+                  <button onclick="selectNode('${n.id}')" class="dk-card p-2.5 text-left transition cursor-pointer ${isSel ? 'ring-2 ring-indigo-500 bg-[#1D2430]' : 'hover:bg-[#1B212D]'}">
+                    <div class="flex items-center gap-2">
+                      ${avatarSVG(n.role, n.status, 34)}
+                      <div class="min-w-0">
+                        <div class="text-xs font-bold text-slate-100 truncate">${n.agent.split('·')[0]}</div>
+                        <div class="text-xs text-[#8B98B0] font-mono-code">${n.duration}</div>
+                      </div>
+                    </div>
+                    <div class="mt-2 flex items-center justify-between">
+                      <span class="text-xs text-slate-300 truncate">${n.title.split(':')[0]}</span>
+                    </div>
+                    <div class="mt-1.5">${statusBadgeHTML(n.status, true)}</div>
+                  </button>
+                `;
+              }).join('')}
+            </div>
+
+            <!-- Maximized Live Code Diff Pane -->
+            <div class="dk-card flex-1 flex flex-col overflow-hidden min-h-[380px]">
+              <div class="px-3 py-2 bg-[#1D2430] border-b border-[#2A3344] flex flex-wrap items-center justify-between gap-2">
+                <div class="flex items-center gap-1.5 overflow-x-auto">
+                  ${task.diffs.map((d, i) => `
+                    <button onclick="selectFile(${i})" class="px-2.5 py-1 rounded-md text-xs font-mono-code cursor-pointer ${i === state.selectedFileIdx ? 'bg-indigo-600 text-white font-bold' : 'bg-[#12161F] text-slate-300 hover:text-white'}">
+                      ${d.file} <span class="text-emerald-300">+${d.adds}</span> <span class="text-rose-300">-${d.dels}</span>
+                    </button>
+                  `).join('')}
+                </div>
+                <span class="text-xs text-[#8B98B0]">实时监听 worktree · ${diff ? diff.owner : ''}</span>
+              </div>
+              <div class="py-2.5 flex-1 overflow-auto bg-[#0D1117]">
+                ${renderDiffLines(diff, true)}
+              </div>
+            </div>
+          </section>
+
+          <!-- Right Rail: Filtered SSE Activity + Boss Chat -->
+          <aside class="lg:col-span-4 bg-[#12161F] p-4 flex flex-col gap-3">
+            <div class="flex items-center justify-between pb-2 border-b border-[#2A3344]">
+              <div class="flex items-center gap-2 min-w-0">
+                ${avatarSVG(node.role, node.status, 34)}
+                <div class="min-w-0">
+                  <div class="text-xs font-bold text-white truncate">${node.title}</div>
+                  <div class="text-xs text-[#8B98B0] truncate">实时节点 SSE 流 · ${node.agent}</div>
+                </div>
+              </div>
+              ${statusBadgeHTML(node.status, true)}
+            </div>
+
+            <div class="space-y-2.5 flex-1 overflow-y-auto max-h-[450px] pr-1">
+              ${renderSSEItems(node, true)}
+            </div>
+
+            <div class="pt-3 border-t border-[#2A3344] space-y-2">
+              <div class="flex items-center justify-between text-xs text-[#8B98B0]">
+                <span>💬 直接向老板或当前节点发指令</span>
+                <button onclick="openHandoffModal()" class="text-amber-400 hover:underline cursor-pointer">手动切换接管 →</button>
+              </div>
+              <div class="flex gap-2">
+                <input type="text" placeholder="例如：把并发超时改成 5s，并补一个超时单测..." class="flex-1 bg-[#161B24] border border-[#2A3344] rounded-lg px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500" />
+                <button onclick="simulateLiveEvent()" class="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer">发送</button>
+              </div>
+            </div>
+          </aside>
+        </div>
+      `;
+    }
+
+    // ==================== Interactive Simulations & Modals ====================
+    let simCounter = 1;
+    function simulateLiveEvent() {
+      const task = getTask();
+      const node = getNode(task);
+      const now = new Date();
+      const ts = now.toTimeString().slice(0, 8);
+      node.sse.push({
+        t: ts,
+        kind: simCounter % 2 === 0 ? 'tool' : 'think',
+        text: simCounter % 2 === 0
+          ? `edit_file -> 实时增量写入边界校验并触发定向单测 (模拟事件 #${simCounter})`
+          : `思考摘要：检查 worktree 改动与 Boss Plan 契约一致，无越界文件修改 (#${simCounter})`
+      });
+      if (task.diffs[0]) {
+        task.diffs[0].adds += 1;
+        task.diffs[0].lines.push({ type: 'add', text: `+  // [Live SSE #${simCounter}] 自动补充防御性断言与清理钩子` });
+      }
+      simCounter++;
+      render();
+    }
+
+    function openHandoffModal() {
+      const task = state.tasks.find(t => t.id === 'task-2') || getTask();
+      const snapshot = `# Handoff Context Snapshot (v1)
+- Task: ${task.name}
+- Worktree: ${task.branch} (已有 2 个未提交改动文件，请直接在此目录续写)
+- Previous Agent: Codex CLI (gpt-5.3-codex) -> 停止原因: HTTP 429 Rate Limit
+
+## 已完成进度
+- [x] Boss 根因定位：wsHub close/error 路径未清理 heartbeatTimer
+- [x] 已修改 src/ws/wsHub.ts (+22/-5)，补齐 clearInterval 与 abort()
+- [x] 已在 src/ws/wsHub.test.ts 写入前 2 个基础断连用例
+
+## 剩余待办（请从这里接管）
+- [ ] 补齐第 3 个并发重连压测用例（验证 100 次闪断后 timer 数为 0）
+- [ ] 运行 \`pnpm test src/ws/wsHub.test.ts\` 确保全绿后交由 Reviewer 审阅`;
+      document.getElementById('handoff-preview').textContent = snapshot;
+      const modal = document.getElementById('handoff-modal');
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+    }
+
+    function copyHandoff() {
+      const txt = document.getElementById('handoff-preview').textContent;
+      navigator.clipboard?.writeText(txt).catch(() => {});
+      const btn = document.getElementById('copy-handoff-btn');
+      btn.textContent = '✅ 已复制到剪贴板';
+      setTimeout(() => { btn.textContent = '📋 复制 Markdown 导出'; }, 1800);
+    }
+
+    function confirmTakeover() {
+      const selected = document.querySelector('input[name="takeover-agent"]:checked')?.value || 'pi';
+      const map = { pi: 'Pi · DeepSeek-V4', claude: 'Claude · Opus', agy: 'Antigravity · Gemini' };
+      const roleMap = { pi: 'pi', claude: 'reviewer', agy: 'boss' };
+      const task2 = state.tasks.find(t => t.id === 'task-2');
+      if (task2) {
+        task2.status = 'running';
+        task2.statusLabel = `已由 ${map[selected]} 接管`;
+        task2.summary = `已无缝导入 Handoff 快照，${map[selected]} 正在同一个 worktree 续写剩余压测用例。`;
+        const coderNode = task2.nodes[1];
+        coderNode.status = 'working';
+        coderNode.role = roleMap[selected];
+        coderNode.agent = map[selected];
+        coderNode.bubble = '已加载 Handoff 快照，正在续写压测...';
+        coderNode.sse.push({
+          t: new Date().toTimeString().slice(0, 8),
+          kind: 'done',
+          text: `🔄 已由 ${map[selected]} 无缝接管！加载 Handoff 上下文包并复用 wt/fix-websocket-leak 已有改动。`
+        });
+      }
+      closeModal('handoff-modal');
+      state.activeTaskId = 'task-2';
+      state.selectedNodeId = 'n2-coder';
+      render();
+    }
+
+    function openReportModal() {
+      const modal = document.getElementById('report-modal');
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+    }
+
+    function openConfigModal() {
+      const modal = document.getElementById('config-modal');
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+    }
+
+    function closeModal(id) {
+      const modal = document.getElementById(id);
+      modal.classList.add('hidden');
+      modal.classList.remove('flex');
+    }
+
+    // ==================== Main Switch & Render ====================
+    function switchProto(name) {
+      state.activeProto = name;
+      render();
+    }
+
+    function render() {
+      ['pixel', 'cartoon', 'cockpit'].forEach(p => {
+        const btn = document.getElementById('tab-' + p);
+        if (p === state.activeProto) {
+          btn.className = 'px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer whitespace-nowrap bg-indigo-600 text-white shadow-xs';
+        } else {
+          btn.className = 'px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap text-[var(--muted-foreground)] hover:text-[var(--foreground)]';
+        }
+      });
+
+      const meta = protoMeta[state.activeProto];
+      document.getElementById('proto-banner').innerHTML = `
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="font-bold text-[var(--foreground)]">${meta.title}</span>
+          <span class="text-[var(--muted-foreground)]">${meta.pros}</span>
+        </div>
+        <span class="text-indigo-500 font-medium">${meta.hint}</span>
+      `;
+
+      const root = document.getElementById('prototype-root');
+      if (state.activeProto === 'pixel') root.innerHTML = renderPixelOffice();
+      else if (state.activeProto === 'cartoon') root.innerHTML = renderCartoonStudio();
+      else root.innerHTML = renderDarkCockpit();
+    }
+
+    render();
+  </script>
+</body>
+</html>

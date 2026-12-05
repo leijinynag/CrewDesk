@@ -1,0 +1,39 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+out/
+release/
+*.tsbuildinfo
+
+# Local runtime & SQLite state
+.crewdesk/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+
+# Logs & Coverage
+logs/
+*.log
+npm-debug.log*
+pnpm-debug.log*
+coverage/
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+*.swp
+*.swo

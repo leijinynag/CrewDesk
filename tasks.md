@@ -10,66 +10,66 @@
 **阶段目标**：浏览器访问 `http://127.0.0.1:5173`，可并行创建多个独立任务，默认以单 Agent 直连模式运行 `codex` / `pi` / `claude`，自动识别 Git 仓库并启用 Worktree 隔离，实时查看折叠式 SSE 节点流与代码 Diff。
 
 ### 1.1 工程初始化与共享协议层
-- [ ] **P1-01 初始化 `pnpm` Monorepo 与工程基建**
+- [x] **P1-01 初始化 `pnpm` Monorepo 与工程基建**
   - **依赖**：无
   - **范围**：配置 `pnpm-workspace.yaml`、根 `package.json`、共享 `tsconfig.base.json`、统一 `lint`/`typecheck`/`test`（Vitest）脚本，创建 `packages/shared`、`packages/daemon`、`packages/web` 三个包骨架。
   - **验收标准**：`pnpm install`、`pnpm typecheck`、`pnpm test` 全部零错误通过。
 
-- [ ] **P1-02 定义共享协议类型与 Zod Schema（`@crewdesk/shared`）**
+- [x] **P1-02 定义共享协议类型与 Zod Schema（`@crewdesk/shared`）**
   - **依赖**：`P1-01`
   - **范围**：定义 `EngineProfile`、`Task`、`TaskNode`、`NormalizedEvent`、`BossPlan`、`ReviewResult`、`HandoffBundle`、`DiffSnapshot` 及 REST API 请求/响应契约；提供严格 Zod 校验函数。
   - **验收标准**：所有核心 Schema 具备正负向单测（缺字段、非法枚举、边界值均正确拦截）。
 
 ### 1.2 本地 Daemon、存储与 SSE 基础设施
-- [ ] **P1-03 搭建 `node:sqlite` 持久层与迁移器（`packages/daemon/src/db`）**
+- [x] **P1-03 搭建 `node:sqlite` 持久层与迁移器（`packages/daemon/src/db`）**
   - **依赖**：`P1-02`
   - **范围**：基于 Node 原生 `node:sqlite`（`DatabaseSync`）实现 `~/.crewdesk/state.db` 初始化、schema 迁移（`engine_profiles`、`tasks`、`task_nodes`、`events`、`handoffs` 5 张表）及类型安全 Repository；支持 `:memory:` 测试库。
   - **验收标准**：覆盖 5 张表 CRUD、并发写与事务回滚、`afterSeq` 顺序查询的单元测试全绿。
 
-- [ ] **P1-04 搭建 Hono 本地服务与 SSE Event Bus（`packages/daemon/src/server.ts`）**
+- [x] **P1-04 搭建 Hono 本地服务与 SSE Event Bus（`packages/daemon/src/server.ts`）**
   - **依赖**：`P1-03`
   - **范围**：仅监听 `127.0.0.1:4318`；实现全局 Event Bus（内存广播 + SQLite 持久化）；实现 `GET /api/health`、`GET /api/tasks/:id/events?afterSeq=N` 断线重连补推 SSE 流；处理 `SIGINT`/`SIGTERM` 优雅退出与活跃子进程回收。
   - **验收标准**：集成测试验证断线后携带 `afterSeq` 重连不丢事件、不重推旧事件；优雅退出无僵尸进程残留。
 
 ### 1.3 统一 CLI Agent Adapter 层
-- [ ] **P1-05 设计 Adapter 抽象基类、进程托管与“适量 SSE”降噪器**
+- [x] **P1-05 设计 Adapter 抽象基类、进程托管与“适量 SSE”降噪器**
   - **依赖**：`P1-02`, `P1-04`
   - **范围**：实现 `AgentAdapter` 接口、统一子进程管理器（`pid -> taskId/nodeId`、强制取消/终止、进程组清理）、80ms `text_delta` 节流合并器、连续读操作折叠聚合器及 `EngineRegistry`（含 `POST /api/engines/probe` 本机 CLI 探测）。
   - **验收标准**：Mock 子进程测试验证取消信号立即杀掉子进程、高频 token 正确节流合并、本机探测可准确识别 `codex`/`pi`/`claude` 是否安装。
 
-- [ ] **P1-06 实现 Codex CLI Adapter（`codex exec --json`）**
+- [x] **P1-06 实现 Codex CLI Adapter（`codex exec --json`）**
   - **依赖**：`P1-05`
   - **范围**：封装 `codex exec --json -C <cwd> -m <model> -s workspace-write` 与 `codex exec resume`，将 Codex JSONL 事件流归一化为 `NormalizedEvent`，未知事件类型宽容降级不崩溃。
   - **验收标准**：基于真实输出样本的 fixture 单测全绿；本地 smoke test 可成功执行一条指令并产出归一化事件。
 
-- [ ] **P1-07 实现 Pi RPC Adapter（`pi --mode rpc`）**
+- [x] **P1-07 实现 Pi RPC Adapter（`pi --mode rpc`）**
   - **依赖**：`P1-05`
   - **范围**：封装 `pi --mode rpc --model <provider/id> --thinking <level> --session-id <id>`，实现 stdin RPC 请求与 stdout JSON 事件流解析（区分 thinking / tool_call / text_delta / completion）。
   - **验收标准**：fixture 单测全绿；本地 smoke test 验证同一 `session-id` 可连续多轮续接上下文。
 
-- [ ] **P1-08 实现 Claude Code Adapter（`claude -p --output-format=stream-json`）**
+- [x] **P1-08 实现 Claude Code Adapter（`claude -p --output-format=stream-json`）**
   - **依赖**：`P1-05`
   - **范围**：封装 `claude -p --output-format=stream-json --verbose --model <model>` 与 `--resume`，归一化工具调用、thinking 与最终输出。
   - **验收标准**：fixture 单测全绿；未知字段与非零退出路径均正确上报事件。
 
 ### 1.4 Git Worktree 隔离与实时 Diff 引擎
-- [ ] **P1-09 实现目录自动探测与任务主 Worktree 管理器**
+- [x] **P1-09 实现目录自动探测与任务主 Worktree 管理器**
   - **依赖**：`P1-03`
   - **范围**：自动判断 `targetDir` 是否为 Git 仓库；Git 仓库下自动在 `<repo>/.crewdesk/worktrees/task-<shortId>` 创建隔离分支 `cd/task-<shortId>`（并自动追加 `.crewdesk/` 到 `.git/info/exclude` 避免污染仓库），实现常见依赖目录（`node_modules`/`.venv`）只读软链复用；非 Git 目录降级为普通工作区。
   - **验收标准**：临时 Git 仓库集成测试验证并行创建 2 个任务互不干扰、不污染主仓库 `git status`、依赖软链可用、非 Git 目录优雅降级。
 
-- [ ] **P1-10 实现实时 Diff 监听与文件变更快照接口**
+- [x] **P1-10 实现实时 Diff 监听与文件变更快照接口**
   - **依赖**：`P1-09`, `P1-04`
   - **范围**：基于 `fs.watch` + 300ms 防抖监听活跃 worktree（忽略 `.git`/`node_modules`/`dist`），执行 `git status --porcelain` 与 `git diff HEAD`（含未跟踪新文件内容补全），通过 `GET /api/tasks/:id/diff` 与 `diff.updated` SSE 实时推送；非 Git 目录推送文件列表变更。
   - **验收标准**：在临时 worktree 修改/新增/删除文件后 500ms 内触发准确 `diff.updated` 事件与准确 `+adds/-dels` 统计。
 
 ### 1.5 单 Agent 编排与方案 A 前端 MVP
-- [ ] **P1-11 实现单 Agent 直连编排器与任务管理 REST API**
+- [x] **P1-11 实现单 Agent 直连编排器与任务管理 REST API**
   - **依赖**：`P1-05`~`P1-10`
   - **范围**：实现 `GET/POST /api/tasks`、`POST /api/tasks/:id/messages`、`POST /api/tasks/:id/stop`；支持默认 `single` 模式下的多轮对话、会话持久化与进程中止。
   - **验收标准**：端到端 API 测试验证并发运行 2 个单 Agent 任务互不阻塞，刷新服务后历史消息与节点完整恢复。
 
-- [ ] **P1-12 搭建方案 A（像素办公室）前端单 Agent 极简工作台（`packages/web`）**
+- [x] **P1-12 搭建方案 A（像素办公室）前端单 Agent 极简工作台（`packages/web`）**
   - **依赖**：`P1-02`, `P1-11`
   - **范围**：
     - 落地方案 A 暖米色像素风 Design Tokens 与复古边框组件；

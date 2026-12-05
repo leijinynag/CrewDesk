@@ -1,0 +1,74 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ============================================================
+ * 方案 A（复古暖米色像素办公室）设计变量
+ * 严格承袭 prototypes/ui-prototypes.html 中的 Theme A。
+ * ============================================================ */
+:root {
+  --px-bg: #F4EFE6;
+  --px-surface: #FFFDF8;
+  --px-surface-2: #EAE1D3;
+  --px-ink: #2C211B;
+  --px-muted: #78695E;
+  --px-border: #3B2D26;
+  --px-maroon: #7A1E2C;
+  --px-gold: #F4C95D;
+  --px-green: #2F7D4E;
+  --px-amber: #D97706;
+  --px-red: #C83737;
+}
+
+.theme-pixel {
+  background: var(--px-bg);
+  color: var(--px-ink);
+  min-height: 100vh;
+}
+
+/* 复古硬阴影卡片：2px 边框 + 3px 3px 0px 阴影。 */
+.px-card {
+  background: var(--px-surface);
+  border: 2px solid var(--px-border);
+  box-shadow: 3px 3px 0px var(--px-border);
+  border-radius: 6px;
+}
+
+/* 像素按钮：hover 上移，active 按压感。 */
+.px-btn {
+  border: 2px solid var(--px-border);
+  box-shadow: 2px 2px 0px var(--px-border);
+  border-radius: 5px;
+  transition: transform 0.08s, box-shadow 0.08s;
+  cursor: pointer;
+}
+.px-btn:hover { transform: translate(-1px, -1px); box-shadow: 3px 3px 0px var(--px-border); }
+.px-btn:active { transform: translate(1px, 1px); box-shadow: 1px 1px 0px var(--px-border); }
+.px-btn:disabled { cursor: not-allowed; opacity: 0.55; transform: none; box-shadow: 2px 2px 0px var(--px-border); }
+
+/* Diff 行高亮（浅色底 + 高对比前景）。 */
+.diff-add { background: #E6F8EC; color: #14532D; }
+.diff-del { background: #FDECEC; color: #7F1D1D; }
+.diff-hunk { background: #EEF2FF; color: #3730A3; }
+.diff-meta { color: var(--px-muted); }
+
+/* 像素小人 / 状态灯动画。 */
+@keyframes floatBob {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-3px); }
+}
+@keyframes pulseDot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.85); }
+}
+.anim-bob { animation: floatBob 2.2s ease-in-out infinite; }
+.anim-pulse { animation: pulseDot 1.4s ease-in-out infinite; }
+
+/* 代码块内的 <code> 继承深色代码盒样式，避免无语言标注的围栏代码块误用行内代码胶囊。 */
+.markdown-prose pre code {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  font-weight: 400;
+}

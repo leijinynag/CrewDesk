@@ -1,0 +1,223 @@
+import {
+  CreateTaskRequestSchema,
+  DiffSnapshotSchema,
+  EngineProfileSchema,
+  NormalizedEventSchema,
+  OrchestrationModeSchema,
+  PickDirectoryResponseSchema,
+  SendMessageRequestSchema,
+  TaskNodeSchema,
+  TaskSchema,
+  UpdateModeRequestSchema,
+  parseOrThrow,
+  type CreateTaskRequest,
+  type DiffSnapshot,
+  type EngineProfile,
+  type NormalizedEvent,
+  type OrchestrationMode,
+  type PickDirectoryResponse,
+  type SendMessageRequest,
+  type Task,
+  type TaskNode,
+} from '@crewdesk/shared';
+import { z } from 'zod';
+
+/**
+ * REST 客户端统一入口。
+ *
+ * 为什么所有响应都要过 Zod 而不是直接 `as`：
+ * - Daemon 与 Web 之间存在 HTTP 边界，运行时数据必须被独立校验；
+ * - 若直接 `as` 会让协议漂移在编译期被掩盖，最终在前端渲染时才炸。
+ */
+
+/** 携带服务端可读 message 的请求错误。 */
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+const HealthResponseSchema = z.object({
+  ok: z.literal(true),
+  service: z.string(),
+  version: z.string(),
+  uptimeMs: z.number().int().nonnegative(),
+  timestamp: z.number().int().nonnegative(),
+});
+
+const EnginesResponseSchema = z.object({ engines: z.array(EngineProfileSchema) });
+const TasksResponseSchema = z.object({ tasks: z.array(TaskSchema) });
+const TaskResponseSchema = z.object({ task: TaskSchema });
+const TaskDetailResponseSchema = z.object({
+  task: TaskSchema,
+  nodes: z.array(TaskNodeSchema),
+  events: z.array(NormalizedEventSchema),
+  diff: DiffSnapshotSchema,
+});
+const SendMessageResponseSchema = z.object({ task: TaskSchema, node: TaskNodeSchema });
+const StopResponseSchema = z.object({ ok: z.literal(true), stopped: z.boolean() });
+const DiffResponseSchema = z.object({ diff: DiffSnapshotSchema });
+const DeleteResponseSchema = z.object({ ok: z.literal(true) });
+
+export interface HealthResponse {
+  ok: true;
+  service: string;
+  version: string;
+  uptimeMs: number;
+  timestamp: number;
+}
+
+export interface TaskDetailResponse {
+  task: Task;
+  nodes: TaskNode[];
+  events: NormalizedEvent[];
+  diff: DiffSnapshot;
+}
+
+export interface SendMessageResponse {
+  task: Task;
+  node: TaskNode;
+}
+
+/** 从非 2xx 响应体中提取服务端 message，绝不把 JSON 解析异常抛给 UI。 */
+function extractMessage(body: unknown, fallback: string): string {
+  if (typeof body === 'object' && body !== null) {
+    const record = body as Record<string, unknown>;
+    if (typeof record.message === 'string') return record.message;
+  }
+  return fallback;
+}
+
+/** 从非 2xx 响应体中提取错误码，供前端按需区分处理。 */
+function extractCode(body: unknown): string {
+  if (typeof body === 'object' && body !== null) {
+    const record = body as Record<string, unknown>;
+    if (typeof record.error === 'string') return record.error;
+  }
+  return 'unknown_error';
+}
+
+async function requestJson<T>(
+  url: string,
+  init: RequestInit,
+  schema: z.ZodType<T>,
+  context: string,
+): Promise<T> {
+  const response = await fetch(url, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init.headers ?? {}),
+    },
+  });
+
+  const text = await response.text();
+  let body: unknown;
+  if (text.length > 0) {
+    try {
+      body = JSON.parse(text) as unknown;
+    } catch {
+      // 响应体不是 JSON 时保持 undefined，后续仍以 HTTP 状态码给出可读错误。
+      body = undefined;
+    }
+  }
+
+  if (!response.ok) {
+    throw new ApiError(response.status, extractCode(body), extractMessage(body, `请求失败 (HTTP ${response.status})`));
+  }
+
+  return parseOrThrow(schema, body, context);
+}
+
+export function fetchHealth(): Promise<HealthResponse> {
+  return requestJson('/api/health', { method: 'GET' }, HealthResponseSchema, 'HealthResponse');
+}
+
+export function fetchEngines(): Promise<{ engines: EngineProfile[] }> {
+  return requestJson('/api/engines', { method: 'GET' }, EnginesResponseSchema, 'EnginesResponse');
+}
+
+export function probeEngines(): Promise<{ engines: EngineProfile[] }> {
+  return requestJson('/api/engines/probe', { method: 'POST' }, EnginesResponseSchema, 'EnginesResponse');
+}
+
+export function fetchTasks(): Promise<{ tasks: Task[] }> {
+  return requestJson('/api/tasks', { method: 'GET' }, TasksResponseSchema, 'TasksResponse');
+}
+
+export async function createTask(req: CreateTaskRequest): Promise<{ task: Task }> {
+  const parsed = CreateTaskRequestSchema.parse(req);
+  return requestJson('/api/tasks', { method: 'POST', body: JSON.stringify(parsed) }, TaskResponseSchema, 'CreateTaskResponse');
+}
+
+export function fetchTaskDetail(taskId: string): Promise<TaskDetailResponse> {
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}`,
+    { method: 'GET' },
+    TaskDetailResponseSchema,
+    'TaskDetailResponse',
+  );
+}
+
+export function updateTaskMode(taskId: string, mode: OrchestrationMode): Promise<{ task: Task }> {
+  const parsed = UpdateModeRequestSchema.parse({ orchestrationMode: OrchestrationModeSchema.parse(mode) });
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}/mode`,
+    { method: 'PATCH', body: JSON.stringify(parsed) },
+    TaskResponseSchema,
+    'UpdateModeResponse',
+  );
+}
+
+export async function sendTaskMessage(taskId: string, req: SendMessageRequest): Promise<SendMessageResponse> {
+  const parsed = SendMessageRequestSchema.parse(req);
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}/messages`,
+    { method: 'POST', body: JSON.stringify(parsed) },
+    SendMessageResponseSchema,
+    'SendMessageResponse',
+  );
+}
+
+export function stopTask(taskId: string): Promise<{ ok: true; stopped: boolean }> {
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}/stop`,
+    { method: 'POST' },
+    StopResponseSchema,
+    'StopTaskResponse',
+  );
+}
+
+export function fetchTaskDiff(taskId: string): Promise<{ diff: DiffSnapshot }> {
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}/diff`,
+    { method: 'GET' },
+    DiffResponseSchema,
+    'DiffResponse',
+  );
+}
+
+export function deleteTask(taskId: string): Promise<{ ok: true }> {
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}`,
+    { method: 'DELETE' },
+    DeleteResponseSchema,
+    'DeleteTaskResponse',
+  );
+}
+
+/** 唤起本机原生文件选择器并返回所选目录绝对路径。 */
+export function pickDirectory(): Promise<PickDirectoryResponse> {
+  return requestJson(
+    '/api/system/pick-directory',
+    { method: 'POST' },
+    PickDirectoryResponseSchema,
+    'PickDirectoryResponse',
+  );
+}

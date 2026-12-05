@@ -1,0 +1,370 @@
+import {
+  AbortError,
+  asRecord,
+  asString,
+  awaitChildExit,
+  formatToolCallSummary,
+  isQuotaErrorText,
+  normalizeModelFlag,
+  probeBinary,
+  safeJsonParse,
+  type AgentAdapter,
+  type AgentRunOptions,
+  type AgentRunResult,
+  type AdapterParseContext,
+  type NormalizedEventDraft,
+  type ProbeResult,
+} from './base.js';
+import type { ProcessManager } from './processManager.js';
+import { SSEReducer } from './sseReducer.js';
+
+export interface CodexParseResult {
+  events: NormalizedEventDraft[];
+  sessionId?: string;
+  finalText?: string;
+  quotaExceeded?: boolean;
+  errorMessage?: string;
+}
+
+function makeEvent(
+  ctx: AdapterParseContext,
+  type: NormalizedEventDraft['type'],
+  summary: string,
+  payload?: Record<string, unknown>,
+): NormalizedEventDraft {
+  return {
+    taskId: ctx.taskId,
+    nodeId: ctx.nodeId,
+    agentId: ctx.agentId,
+    type,
+    summary,
+    ...(payload === undefined ? {} : { payload }),
+  };
+}
+
+function extractErrorMessage(record: Record<string, unknown>): string {
+  const direct = asString(record.message) ?? asString(record.error) ?? asString(record.detail);
+  if (direct !== undefined) return direct;
+
+  const errorRecord = asRecord(record.error);
+  if (errorRecord !== undefined) {
+    return asString(errorRecord.message) ?? asString(errorRecord.detail) ?? JSON.stringify(errorRecord);
+  }
+
+  return JSON.stringify(record);
+}
+
+/**
+ * 解析单行 Codex `exec --json` JSONL。
+ *
+ * 纯函数：不依赖任何 I/O，便于 fixture 单测。
+ * 未知事件不做崩溃处理，统一降级为简洁 `node.step`。
+ */
+export function parseCodexJsonLine(rawLine: string, ctx: AdapterParseContext): CodexParseResult {
+  const parsed = safeJsonParse(rawLine);
+  const record = asRecord(parsed);
+  if (record === undefined) {
+    return { events: [] };
+  }
+
+  const type = asString(record.type);
+  if (type === undefined) {
+    return { events: [makeEvent(ctx, 'node.step', '收到无法识别的 Codex 事件', { eventType: 'unknown' })] };
+  }
+
+  switch (type) {
+    case 'thread.started': {
+      const sessionId = asString(record.thread_id) ?? asString(record.session_id);
+      return {
+        events: [
+          makeEvent(ctx, 'node.step', '已建立会话', sessionId === undefined ? undefined : { sessionId }),
+        ],
+        ...(sessionId === undefined ? {} : { sessionId }),
+      };
+    }
+
+    case 'item.started':
+    case 'item.completed': {
+      const item = asRecord(record.item);
+      const itemType = asString(item?.type);
+      if (item === undefined || itemType === undefined) {
+        return { events: [makeEvent(ctx, 'node.step', '收到无 item 类型的 Codex 事件')] };
+      }
+
+      if (itemType === 'reasoning') {
+        const text = asString(item.text);
+        if (text === undefined || text.length === 0) return { events: [] };
+        return { events: [makeEvent(ctx, 'node.thinking', text, { text })] };
+      }
+
+      if (itemType === 'command_execution') {
+        const command = asString(item.command) ?? '';
+        const toolCallId = asString(item.id);
+        const exitCode = typeof item.exit_code === 'number' ? item.exit_code : undefined;
+        if (type === 'item.started') {
+          return {
+            events: [
+              makeEvent(ctx, 'node.tool_call', formatToolCallSummary('bash', { command }), {
+                tool: 'bash',
+                ...(toolCallId === undefined ? {} : { toolCallId }),
+                command,
+                input: { command },
+              }),
+            ],
+          };
+        }
+        const output = asString(item.aggregated_output) ?? asString(item.output) ?? '';
+        const isError = exitCode !== undefined && exitCode !== 0;
+        return {
+          events: [
+            makeEvent(ctx, 'node.tool_result', `命令执行${isError ? '失败' : '完成'} ${command}`.trim(), {
+              tool: 'bash',
+              ...(toolCallId === undefined ? {} : { toolCallId }),
+              isError,
+              command,
+              output,
+            }),
+          ],
+        };
+      }
+
+      if (itemType === 'file_change') {
+        const filePath = asString(item.path) ?? '';
+        const toolCallId = asString(item.id);
+        if (type === 'item.started') {
+          return {
+            events: [
+              makeEvent(ctx, 'node.tool_call', formatToolCallSummary('edit', { path: filePath }), {
+                tool: 'edit',
+                ...(toolCallId === undefined ? {} : { toolCallId }),
+                path: filePath,
+                input: { path: filePath },
+              }),
+            ],
+          };
+        }
+        return {
+          events: [
+            makeEvent(ctx, 'node.tool_result', `文件修改完成 ${filePath}`.trim(), {
+              tool: 'edit',
+              ...(toolCallId === undefined ? {} : { toolCallId }),
+              isError: false,
+              path: filePath,
+            }),
+          ],
+        };
+      }
+
+      if (itemType === 'mcp_tool_call') {
+        const tool = asString(item.tool) ?? asString(item.name) ?? 'mcp_tool';
+        const toolCallId = asString(item.id);
+        const args = asRecord(item.arguments);
+        if (type === 'item.started') {
+          return {
+            events: [
+              makeEvent(ctx, 'node.tool_call', formatToolCallSummary(tool, args), {
+                tool,
+                ...(toolCallId === undefined ? {} : { toolCallId }),
+                ...(args === undefined ? {} : { input: args }),
+              }),
+            ],
+          };
+        }
+        const output = asString(item.result) ?? asString(item.output) ?? '';
+        return {
+          events: [
+            makeEvent(ctx, 'node.tool_result', `工具执行完成 ${tool}`, {
+              tool,
+              ...(toolCallId === undefined ? {} : { toolCallId }),
+              isError: item.status === 'failed',
+              ...(output.length > 0 ? { output } : {}),
+            }),
+          ],
+        };
+      }
+
+      if (itemType === 'agent_message') {
+        const text = asString(item.text);
+        if (text === undefined || text.length === 0) return { events: [] };
+        return {
+          events: [makeEvent(ctx, 'node.text_delta', text, { delta: text })],
+          finalText: text,
+        };
+      }
+
+      // 其他 item 类型（如 mcp_tool_call 等）宽容降级为 step。
+      return { events: [makeEvent(ctx, 'node.step', `Codex item: ${itemType}`, { itemType })] };
+    }
+
+    case 'error':
+    case 'turn.failed': {
+      const message = extractErrorMessage(record);
+      if (isQuotaErrorText(message)) {
+        return {
+          events: [makeEvent(ctx, 'node.quota_exceeded', '检测到限流，需要切换引擎或稍后重试', { message })],
+          quotaExceeded: true,
+        };
+      }
+      return { events: [], errorMessage: message };
+    }
+
+    default: {
+      // 未知 JSON 对象：宽容降级，绝不崩溃。
+      return { events: [makeEvent(ctx, 'node.step', `未知 Codex 事件: ${type}`, { eventType: type })] };
+    }
+  }
+}
+
+function buildCodexArgs(options: AgentRunOptions): string[] {
+  const extraArgs = options.extraArgs ?? [];
+  const model = normalizeModelFlag(options.model);
+  if (options.sessionId === undefined) {
+    return [
+      'exec',
+      '--json',
+      '-C',
+      options.cwd,
+      '-s',
+      'workspace-write',
+      ...(model !== undefined ? ['-m', model] : []),
+      ...extraArgs,
+      '-',
+    ];
+  }
+  return [
+    'exec',
+    'resume',
+    options.sessionId,
+    '--json',
+    '-C',
+    options.cwd,
+    ...(model !== undefined ? ['-m', model] : []),
+    ...extraArgs,
+    '-',
+  ];
+}
+
+/**
+ * Codex CLI 适配器：`codex exec --json`。
+ *
+ * 通过 stdin 传入 prompt，避免 shell 转义问题；
+ * stderr 单独收集，用于非 JSON 路径下的错误与限流探测。
+ */
+export class CodexAdapter implements AgentAdapter {
+  readonly adapterType = 'codex' as const;
+
+  constructor(private readonly processManager: ProcessManager) {}
+
+  async run(options: AgentRunOptions): Promise<AgentRunResult> {
+    const binaryPath = options.binaryPath ?? 'codex';
+    const args = buildCodexArgs(options);
+    const ctx: AdapterParseContext = {
+      taskId: options.taskId,
+      nodeId: options.nodeId,
+      agentId: options.agentId,
+    };
+
+    const reducer = new SSEReducer(options.onEvent);
+    let sessionId = options.sessionId;
+    let finalText = '';
+    let quotaExceeded = false;
+    let errorMessage: string | undefined;
+    let stderr = '';
+    let stdoutBuffer = '';
+
+    const handleLine = (line: string): void => {
+      const parsed = parseCodexJsonLine(line, ctx);
+      for (const event of parsed.events) {
+        reducer.push(event);
+      }
+      if (parsed.sessionId !== undefined) sessionId = parsed.sessionId;
+      if (parsed.finalText !== undefined) finalText = parsed.finalText;
+      if (parsed.quotaExceeded === true) quotaExceeded = true;
+      if (parsed.errorMessage !== undefined) errorMessage = parsed.errorMessage;
+    };
+
+    try {
+      const child = this.processManager.spawn({
+        taskId: options.taskId,
+        nodeId: options.nodeId,
+        command: binaryPath,
+        args,
+        cwd: options.cwd,
+        signal: options.signal,
+      });
+
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (chunk: string) => {
+        stdoutBuffer += chunk;
+        let newlineIndex = stdoutBuffer.indexOf('\n');
+        while (newlineIndex >= 0) {
+          const line = stdoutBuffer.slice(0, newlineIndex);
+          stdoutBuffer = stdoutBuffer.slice(newlineIndex + 1);
+          if (line.trim().length > 0) handleLine(line);
+          newlineIndex = stdoutBuffer.indexOf('\n');
+        }
+      });
+
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', (chunk: string) => {
+        stderr += chunk;
+      });
+      child.stdin.on('error', (error: Error) => {
+        // 取消 / 进程提前退出时 stdin 可能 EPIPE，这里只记录，避免未处理 stream error 打崩 Daemon。
+        if (!options.signal.aborted) errorMessage = errorMessage ?? error.message;
+      });
+
+      try {
+        child.stdin.end(options.prompt);
+      } catch (error) {
+        errorMessage = errorMessage ?? (error instanceof Error ? error.message : String(error));
+      }
+
+      const exit = await awaitChildExit(child);
+
+      if (stdoutBuffer.trim().length > 0) {
+        handleLine(stdoutBuffer);
+        stdoutBuffer = '';
+      }
+
+      if (!quotaExceeded && isQuotaErrorText(stderr)) {
+        quotaExceeded = true;
+        reducer.push({
+          taskId: options.taskId,
+          nodeId: options.nodeId,
+          agentId: options.agentId,
+          type: 'node.quota_exceeded',
+          summary: '检测到限流，需要切换引擎或稍后重试',
+          payload: { raw: stderr.trim() },
+        });
+      }
+
+      reducer.flush();
+
+      const aborted = options.signal.aborted || exit.signalCode !== null;
+      const exitCode = exit.exitCode;
+      if (exitCode !== 0 && errorMessage === undefined) {
+        errorMessage = stderr.trim().length > 0 ? stderr.trim() : `Codex 进程退出码 ${exitCode}`;
+      }
+
+      return { finalText, sessionId, exitCode, aborted, quotaExceeded, errorMessage };
+    } catch (error) {
+      reducer.flush();
+      if (error instanceof AbortError) {
+        return { finalText, sessionId, exitCode: 0, aborted: true, quotaExceeded, errorMessage: '任务已取消' };
+      }
+      return {
+        finalText,
+        sessionId,
+        exitCode: 1,
+        aborted: options.signal.aborted,
+        quotaExceeded,
+        errorMessage: errorMessage ?? (error instanceof Error ? error.message : String(error)),
+      };
+    }
+  }
+
+  probe(binaryPath?: string): Promise<ProbeResult> {
+    return probeBinary(binaryPath ?? 'codex');
+  }
+}

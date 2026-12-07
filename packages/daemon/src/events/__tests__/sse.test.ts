@@ -19,6 +19,8 @@ function makeTask(overrides: Partial<Task> = {}): Task {
     defaultModel: null,
     status: 'idle',
     plan: null,
+    multiAgentConfig: null,
+    reviewResult: null,
     reportPath: null,
     createdAt: now,
     updatedAt: now,

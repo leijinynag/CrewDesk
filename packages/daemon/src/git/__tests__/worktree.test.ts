@@ -6,18 +6,24 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import type { DiffSnapshot, NormalizedEvent, Task } from '@crewdesk/shared';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { openDatabase } from '../../db/database.js';
 import { CrewRepositories } from '../../db/repositories.js';
 import { TaskEventBus } from '../../events/eventBus.js';
-import { DiffWatcherManager, computeDiffSnapshot } from '../diffWatcher.js';
+import {
+  DiffWatcherManager,
+  captureNonGitBaseline,
+  cleanupNonGitBaseline,
+  computeDiffSnapshot,
+} from '../diffWatcher.js';
 import {
   TargetDirectoryError,
   cleanupTaskWorktree,
@@ -58,6 +64,8 @@ function makeTask(overrides: Partial<Task> = {}): Task {
     defaultModel: null,
     status: 'idle',
     plan: null,
+    multiAgentConfig: null,
+    reviewResult: null,
     reportPath: null,
     createdAt: now,
     updatedAt: now,
@@ -84,8 +92,20 @@ function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
 }
 
 const tempDirs: string[] = [];
+const prevBaselineDir = process.env.CREWDESK_BASELINE_DIR;
+
+beforeEach(() => {
+  const baselineDir = mkdtempSync(path.join(os.tmpdir(), 'crewdesk-baseline-'));
+  tempDirs.push(baselineDir);
+  process.env.CREWDESK_BASELINE_DIR = baselineDir;
+});
 
 afterEach(() => {
+  if (prevBaselineDir === undefined) {
+    delete process.env.CREWDESK_BASELINE_DIR;
+  } else {
+    process.env.CREWDESK_BASELINE_DIR = prevBaselineDir;
+  }
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -202,12 +222,12 @@ describe('Git Worktree 隔离管理器', () => {
     expect(git(repo, ['status', '--porcelain']).trim()).toBe('');
   });
 
-  it('非 Git 目录优雅降级为普通工作区', async () => {
+  it('非 Git 目录支持基线冻结与新增/修改/删除真实 Diff 统计', async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), 'crewdesk-wt-plain-'));
     tempDirs.push(dir);
-    writeFileSync(path.join(dir, 'a.txt'), 'a');
+    writeFileSync(path.join(dir, 'a.txt'), 'line1\nline2\n');
     mkdirSync(path.join(dir, 'sub'));
-    writeFileSync(path.join(dir, 'sub', 'b.txt'), 'b');
+    writeFileSync(path.join(dir, 'sub', 'b.txt'), 'old1\nold2\n');
 
     const prepared = await prepareTaskWorkspace('task-plain', dir);
     expect(prepared.isGitRepo).toBe(false);
@@ -215,13 +235,54 @@ describe('Git Worktree 隔离管理器', () => {
     expect(prepared.branchName).toBeNull();
     expect(prepared.effectiveCwd).toBe(path.resolve(dir));
 
-    const snapshot = await computeDiffSnapshot(
-      makeTask({ id: 'task-plain', targetDir: dir, isGitRepo: false }),
-    );
-    expect(snapshot.isGitRepo).toBe(false);
-    expect(snapshot.files).toEqual([]);
-    expect(snapshot.workspaceFiles).toContain('a.txt');
-    expect(snapshot.workspaceFiles).toContain('sub/b.txt');
+    captureNonGitBaseline('task-plain', dir);
+
+    const task = makeTask({ id: 'task-plain', targetDir: dir, isGitRepo: false });
+    const initial = await computeDiffSnapshot(task);
+    expect(initial.isGitRepo).toBe(false);
+    expect(initial.files).toEqual([]);
+    expect(initial.totalAdditions).toBe(0);
+    expect(initial.totalDeletions).toBe(0);
+    expect(initial.workspaceFiles).toContain('a.txt');
+    expect(initial.workspaceFiles).toContain('sub/b.txt');
+
+    // 新增、修改、删除各一例，验证真实增删行与 Unified Diff 内容
+    writeFileSync(path.join(dir, 'bubble_sort.py'), 'def sort(a):\n    return sorted(a)\n');
+    writeFileSync(path.join(dir, 'a.txt'), 'line1\nline2-edited\nline3\n');
+    unlinkSync(path.join(dir, 'sub', 'b.txt'));
+
+    const changed = await computeDiffSnapshot(task);
+    expect(changed.files).toHaveLength(3);
+    const added = changed.files.find((f) => f.path === 'bubble_sort.py');
+    const modified = changed.files.find((f) => f.path === 'a.txt');
+    const deleted = changed.files.find((f) => f.path === 'sub/b.txt');
+    expect(added).toMatchObject({ status: 'added', additions: 2, deletions: 0 });
+    expect(added?.unifiedDiff).toContain('+def sort(a):');
+    expect(modified).toMatchObject({ status: 'modified', additions: 2, deletions: 1 });
+    expect(modified?.unifiedDiff).toContain('+line2-edited');
+    expect(deleted).toMatchObject({ status: 'deleted', additions: 0, deletions: 2 });
+    expect(changed.totalAdditions).toBe(4);
+    expect(changed.totalDeletions).toBe(3);
+
+    cleanupNonGitBaseline('task-plain');
+  });
+
+  it('Git 目录支持含空格文件名与 中文路径 的 Diff 统计', async () => {
+    const repo = initRepo();
+    const prepared = await prepareTaskWorkspace('task-space', repo);
+    const task = makeTask({
+      id: 'task-space',
+      targetDir: repo,
+      isGitRepo: true,
+      worktreePath: prepared.worktreePath,
+      branchName: prepared.branchName,
+    });
+
+    writeFileSync(path.join(prepared.worktreePath!, 'sub file.py'), 'x = 1\ny = 2\n');
+    const snapshot = await computeDiffSnapshot(task);
+    const py = snapshot.files.find((f) => f.path === 'sub file.py');
+    expect(py?.additions).toBe(2);
+    expect(py?.unifiedDiff).toContain('+x = 1');
   });
 
   it('不存在的 targetDir 抛出 TargetDirectoryError', async () => {

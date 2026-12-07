@@ -4,7 +4,9 @@ import type { CreateTaskRequest } from '@crewdesk/shared';
 
 import { pickDirectory } from '../api/client';
 import { useCrewStore } from '../stores/useCrewStore';
+import { ENGINE_STATUS_META } from '../utils/statusMeta';
 import { PixelAvatar } from './PixelAvatar';
+import { PixelIcon } from './ui/PixelIcon';
 
 export function NewTaskModal(): ReactElement {
   const open = useCrewStore((state) => state.newTaskModalOpen);
@@ -21,12 +23,10 @@ export function NewTaskModal(): ReactElement {
   const [pickingDir, setPickingDir] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
-  // 每次打开时，默认选中第一个可用引擎，避免用户手滑提交空引擎。
   useEffect(() => {
     if (!open) return;
     setSubmitError(null);
-    const preferred =
-      engines.find((engine) => engine.status === 'available') ?? engines[0];
+    const preferred = engines.find((engine) => engine.status === 'available') ?? engines[0];
     setEngineId(preferred?.id ?? '');
   }, [open, engines]);
 
@@ -44,15 +44,15 @@ export function NewTaskModal(): ReactElement {
     };
 
     if (req.title.length === 0) {
-      setSubmitError('请输入任务标题。');
+      setSubmitError('请输入任务标题');
       return;
     }
     if (req.targetDir.length === 0) {
-      setSubmitError('请选择目标工作目录。');
+      setSubmitError('请选择工作目录');
       return;
     }
     if (req.engineId.length === 0) {
-      setSubmitError('请选择默认本地 Agent。');
+      setSubmitError('请选择默认引擎');
       return;
     }
 
@@ -63,8 +63,7 @@ export function NewTaskModal(): ReactElement {
       setModel('');
       closeNewTaskModal();
     } else {
-      // createTask 已将后端可读错误写入 errorBanner，这里读取最新值便于弹窗内就地展示。
-      setSubmitError(useCrewStore.getState().errorBanner ?? '创建任务失败。');
+      setSubmitError(useCrewStore.getState().errorBanner ?? '创建任务失败');
     }
   };
 
@@ -78,8 +77,7 @@ export function NewTaskModal(): ReactElement {
         setTargetDir(result.path);
       }
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : '打开系统文件夹选择器失败。';
-      setSubmitError(message);
+      setSubmitError(error instanceof Error ? error.message : '打开目录选择器失败');
     } finally {
       setPickingDir(false);
     }
@@ -87,76 +85,78 @@ export function NewTaskModal(): ReactElement {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4">
-      <div className="px-card w-full max-w-xl overflow-hidden">
+      <div className="px-panel w-full max-w-lg overflow-hidden">
         <div className="flex items-center justify-between border-b-2 border-[var(--px-border)] bg-[var(--px-gold)] px-4 py-2.5">
-          <span className="text-sm font-extrabold text-[var(--px-ink)]">+ 新建本地 Coding 任务</span>
+          <span className="text-sm font-extrabold text-[var(--px-ink)]">新建任务</span>
           <button
+            type="button"
             onClick={closeNewTaskModal}
-            className="px-btn h-7 w-7 bg-[var(--px-surface)] text-sm font-bold"
+            className="px-btn px-btn--icon bg-[var(--px-surface)]"
             aria-label="关闭"
           >
-            ✕
+            <PixelIcon name="close" size={11} />
           </button>
         </div>
 
         <div className="space-y-3.5 p-4 text-xs">
           <label className="block">
-            <span className="mb-1 block font-bold">任务标题</span>
+            <span className="mb-1 block font-bold">标题</span>
             <input
               value={title}
               onChange={(event) => setTitle(event.target.value)}
-              className="w-full rounded-md border-2 border-[var(--px-border)] bg-white px-2.5 py-2 focus:outline-none"
+              className="px-input w-full"
             />
           </label>
 
           <div>
-            <span className="mb-1 block font-bold">目标工作目录</span>
+            <span className="mb-1 block font-bold">工作目录</span>
             <div className="flex items-stretch gap-2">
               <div
-                className={`flex min-w-0 flex-1 items-center rounded-md border-2 border-[var(--px-border)] bg-[var(--px-bg)] px-2.5 py-2 font-mono ${
+                className={`flex min-w-0 flex-1 items-center rounded-[5px] border-2 border-[var(--px-border)] bg-[var(--px-bg)] px-2.5 py-2 font-mono ${
                   targetDir.length > 0 ? 'text-[var(--px-ink)]' : 'text-[var(--px-muted)]'
                 }`}
-                title={targetDir || '尚未选择目录'}
+                title={targetDir || '未选择'}
               >
-                <span className="truncate">{targetDir || '尚未选择目录'}</span>
+                <span className="truncate">{targetDir || '未选择'}</span>
               </div>
               <button
                 type="button"
                 onClick={() => void handlePickDirectory()}
                 disabled={pickingDir || creatingTask}
-                className="px-btn shrink-0 bg-[var(--px-gold)] px-3 py-2 text-xs font-extrabold text-[var(--px-ink)] disabled:opacity-55"
+                className="px-btn px-btn--gold shrink-0 px-3"
               >
-                {pickingDir ? '选择中...' : '📁 选择目录'}
+                <PixelIcon name="folder" size={12} />
+                <span>{pickingDir ? '选择中…' : '选择目录'}</span>
               </button>
             </div>
-            <span className="mt-1 block text-[var(--px-muted)]">
-              Daemon 会自动探测是否为 Git 仓库，并为 Git 任务创建隔离 worktree。
-            </span>
           </div>
 
           <div>
-            <span className="mb-1 block font-bold">默认本地 Agent</span>
+            <span className="mb-1 block font-bold">默认引擎</span>
             <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
               {engines.map((engine) => {
                 const active = engine.id === engineId;
+                const meta = ENGINE_STATUS_META[engine.status];
                 return (
                   <button
                     key={engine.id}
+                    type="button"
                     onClick={() => setEngineId(engine.id)}
-                    className={`flex items-center gap-2 rounded-md border-2 p-2 text-left ${
+                    className={`flex items-center gap-2 rounded-[5px] border-2 p-2 text-left transition ${
                       active
                         ? 'border-[var(--px-maroon)] bg-[var(--px-bg)]'
-                        : 'border-[var(--px-border)]/30 bg-white hover:bg-[var(--px-bg)]'
+                        : 'border-[var(--px-line)] bg-white hover:border-[var(--px-border)]'
                     }`}
                   >
-                    <PixelAvatar adapter={engine.adapterType} status="idle" size={26} />
+                    <PixelAvatar adapter={engine.adapterType} status="idle" size={24} />
                     <span className="min-w-0 flex-1">
                       <span className="block truncate font-bold">{engine.displayName}</span>
-                      <span className="block truncate font-mono text-xs text-[var(--px-muted)]">
-                        {engine.status === 'available' ? '在线' : engine.status} · {engine.version ?? '未知版本'}
+                      <span className="block truncate font-mono text-[11px] text-[var(--px-muted)]">
+                        {meta.label}
+                        {engine.version ? ` · ${engine.version}` : ''}
                       </span>
                     </span>
-                    {active ? <span className="text-[var(--px-maroon)]">✓</span> : null}
+                    {active ? <PixelIcon name="check" size={12} className="text-[var(--px-maroon)]" /> : null}
                   </button>
                 );
               })}
@@ -164,32 +164,41 @@ export function NewTaskModal(): ReactElement {
           </div>
 
           <label className="block">
-            <span className="mb-1 block font-bold">模型覆盖（可选）</span>
+            <span className="mb-1 block font-bold">模型（可选）</span>
             <input
               value={model}
+              list="new-task-model-options"
               onChange={(event) => setModel(event.target.value)}
-              placeholder="留空则跟随引擎默认模型"
-              className="w-full rounded-md border-2 border-[var(--px-border)] bg-white px-2.5 py-2 font-mono focus:outline-none"
+              placeholder="默认"
+              className="px-input w-full font-mono"
             />
+            <datalist id="new-task-model-options">
+              {(engines.find((e) => e.id === engineId)?.models ?? []).map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.label}
+                </option>
+              ))}
+            </datalist>
           </label>
 
           {submitError !== null || errorBanner !== null ? (
-            <div className="rounded-md border-2 border-[var(--px-red)] bg-red-50 px-2.5 py-2 font-bold text-[var(--px-red)]">
+            <div className="rounded-[5px] border-2 border-[var(--px-red)] bg-[#FDE7E7] px-2.5 py-2 font-bold text-[#9B2222]">
               {submitError ?? errorBanner}
             </div>
           ) : null}
         </div>
 
-        <div className="flex justify-end gap-2 border-t-2 border-[var(--px-border)]/30 bg-[var(--px-surface-2)] px-4 py-3">
-          <button onClick={closeNewTaskModal} className="px-btn bg-white px-3 py-1.5 text-xs font-bold">
+        <div className="flex justify-end gap-2 border-t-2 border-[var(--px-line)] bg-[var(--px-surface-2)] px-4 py-2.5">
+          <button type="button" onClick={closeNewTaskModal} className="px-btn">
             取消
           </button>
           <button
+            type="button"
             onClick={() => void submit()}
             disabled={creatingTask}
-            className="px-btn bg-[var(--px-maroon)] px-4 py-1.5 text-xs font-extrabold text-white disabled:opacity-55"
+            className="px-btn px-btn--primary px-4"
           >
-            {creatingTask ? '创建中…' : '创建并进入任务'}
+            {creatingTask ? '创建中…' : '创建'}
           </button>
         </div>
       </div>

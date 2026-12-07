@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   AdapterTypeSchema,
+  ApprovePlanRequestSchema,
   BossPlanSchema,
   CreateTaskRequestSchema,
   DiffSnapshotSchema,
   EngineProfileSchema,
   HandoffBundleSchema,
+  MultiAgentConfigSchema,
   NormalizedEventSchema,
   NormalizedEventTypeSchema,
   ProtocolValidationError,
@@ -15,6 +17,7 @@ import {
   TaskSchema,
   TaskStatusSchema,
   UpdateModeRequestSchema,
+  UpdateTaskConfigRequestSchema,
   parseOrThrow,
 } from '../index';
 
@@ -55,9 +58,35 @@ describe('共享协议层正向校验', () => {
     expect(profile.extraArgs).toEqual(['--thinking', 'high']);
   });
 
-  it('BossPlanSchema 接受合法规划', () => {
+  it('BossPlanSchema 接受合法规划并兼容历史字段默认值', () => {
     const plan = BossPlanSchema.parse(validBossPlan);
     expect(plan.subtasks[0]?.dependsOn).toEqual([]);
+    expect(plan.intent).toBe('orchestrate');
+    expect(plan.skipReview).toBe(false);
+
+    const directPlan = BossPlanSchema.parse({
+      intent: 'direct_reply',
+      directReply: '当前目录仅包含 README.md。',
+      goalSummary: '回答目录查询问题',
+      complexity: 'simple',
+      architectureNotes: '',
+      subtasks: [],
+      acceptanceCriteria: [],
+    });
+    expect(directPlan.intent).toBe('direct_reply');
+    expect(directPlan.directReply).toContain('README.md');
+  });
+
+  it('SendMessageRequestSchema 与 UpdateTaskConfigRequestSchema 支持强化协作与换默认引擎', () => {
+    const msgDefault = SendMessageRequestSchema.parse({ content: 'hello' });
+    expect(msgDefault.forceOrchestrate).toBe(false);
+
+    const msgForced = SendMessageRequestSchema.parse({ content: 'refactor', forceOrchestrate: true });
+    expect(msgForced.forceOrchestrate).toBe(true);
+
+    const cfg = UpdateTaskConfigRequestSchema.parse({ defaultEngineId: 'claude', defaultModel: null });
+    expect(cfg.defaultEngineId).toBe('claude');
+    expect(cfg.defaultModel).toBeNull();
   });
 
   it('TaskSchema 接受单 Agent 模式且 plan 为 null 的合法任务', () => {
@@ -74,12 +103,16 @@ describe('共享协议层正向校验', () => {
       defaultModel: null,
       status: 'idle',
       plan: null,
+      multiAgentConfig: null,
+      reviewResult: null,
       reportPath: null,
       createdAt: NOW,
       updatedAt: NOW,
     });
     expect(task.orchestrationMode).toBe('single');
     expect(task.plan).toBeNull();
+    expect(task.multiAgentConfig).toBeNull();
+    expect(task.reviewResult).toBeNull();
   });
 
   it('TaskNodeSchema 接受合法节点', () => {
@@ -175,6 +208,39 @@ describe('共享协议层正向校验', () => {
     ).toBe('请实现登录');
     expect(UpdateModeRequestSchema.parse({ orchestrationMode: 'multi' }).orchestrationMode).toBe('multi');
   });
+
+  it('MultiAgentConfigSchema 填充默认 model 与 maxReviewRounds', () => {
+    const config = MultiAgentConfigSchema.parse({
+      bossEngineId: 'agy',
+      workerEngineIds: ['codex', 'claude'],
+      reviewerEngineId: 'pi',
+    });
+    expect(config.bossModel).toBeNull();
+    expect(config.reviewerModel).toBeNull();
+    expect(config.maxReviewRounds).toBe(2);
+  });
+
+  it('UpdateTaskConfigRequestSchema 支持局部更新', () => {
+    expect(
+      UpdateTaskConfigRequestSchema.parse({ autoApprovePlan: true }).autoApprovePlan,
+    ).toBe(true);
+    expect(
+      UpdateTaskConfigRequestSchema.parse({}).multiAgentConfig,
+    ).toBeUndefined();
+  });
+
+  it('ApprovePlanRequestSchema 接受 approve 与子任务指派', () => {
+    const request = ApprovePlanRequestSchema.parse({
+      action: 'approve',
+      subtaskAssignments: {
+        w1: { engineId: 'codex', model: null },
+        w2: { engineId: 'agy' },
+      },
+      autoApprovePlan: true,
+    });
+    expect(request.subtaskAssignments?.w1?.engineId).toBe('codex');
+    expect(request.autoApprovePlan).toBe(true);
+  });
 });
 
 describe('共享协议层负向校验', () => {
@@ -216,6 +282,39 @@ describe('共享协议层负向校验', () => {
   it('拒绝越界 ReviewResult.score', () => {
     expect(() => ReviewResultSchema.parse({ verdict: 'PASS', score: 11, summary: 'x', issues: [] })).toThrow();
     expect(() => ReviewResultSchema.parse({ verdict: 'PASS', score: -1, summary: 'x', issues: [] })).toThrow();
+  });
+
+  it('拒绝 workerEngineIds 空数组', () => {
+    expect(() =>
+      MultiAgentConfigSchema.parse({
+        bossEngineId: 'agy',
+        workerEngineIds: [],
+        reviewerEngineId: 'pi',
+      }),
+    ).toThrow();
+  });
+
+  it('拒绝 maxReviewRounds 越界（0 与 6）', () => {
+    expect(() =>
+      MultiAgentConfigSchema.parse({
+        bossEngineId: 'agy',
+        workerEngineIds: ['codex'],
+        reviewerEngineId: 'pi',
+        maxReviewRounds: 0,
+      }),
+    ).toThrow();
+    expect(() =>
+      MultiAgentConfigSchema.parse({
+        bossEngineId: 'agy',
+        workerEngineIds: ['codex'],
+        reviewerEngineId: 'pi',
+        maxReviewRounds: 6,
+      }),
+    ).toThrow();
+  });
+
+  it('拒绝 ApprovePlanRequest 非法 action', () => {
+    expect(() => ApprovePlanRequestSchema.parse({ action: 'later' })).toThrow();
   });
 
   it('parseOrThrow 抛出 ProtocolValidationError 并包含上下文信息', () => {

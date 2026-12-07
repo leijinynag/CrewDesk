@@ -14,7 +14,7 @@ import type { Task } from '@crewdesk/shared';
  */
 
 /** 顶层依赖目录白名单：源目录存在时软链复用到 worktree，避免重复安装依赖。 */
-const REUSABLE_DEP_DIRS = ['node_modules', '.venv', '.pnpm-store'] as const;
+export const REUSABLE_DEP_DIRS = ['node_modules', '.venv', '.pnpm-store'] as const;
 
 export interface WorkspacePrepareResult {
   isGitRepo: boolean;
@@ -37,16 +37,20 @@ export class TargetDirectoryError extends Error {
   }
 }
 
-interface GitExecResult {
+export interface GitExecResult {
   code: number | null;
   stdout: string;
   stderr: string;
 }
 
-/** 以 Promise 形式执行 git；返回退出码而非在非零退出时抛错，便于探测非 Git 仓库。 */
-function execGit(args: string[], cwd: string): Promise<GitExecResult> {
+/**
+ * 以 Promise 形式执行 git；返回退出码而非在非零退出时抛错，便于探测非 Git 仓库。
+ *
+ * 可选的 `input` 会写入子进程 stdin，供 `git apply` 等需要从管道读取补丁的场景复用。
+ */
+export function execGit(args: string[], cwd: string, input?: string): Promise<GitExecResult> {
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       'git',
       args,
       { cwd, encoding: 'utf8', windowsHide: true, maxBuffer: 10 * 1024 * 1024 },
@@ -65,6 +69,10 @@ function execGit(args: string[], cwd: string): Promise<GitExecResult> {
         });
       },
     );
+
+    if (input !== undefined) {
+      child.stdin?.end(input);
+    }
   });
 }
 
@@ -99,7 +107,7 @@ export async function detectGitRepo(targetDir: string): Promise<GitRepoDetection
 }
 
 /** 把 taskId 压缩成安全的短标识，用于 worktree 目录与分支命名。 */
-function shortTaskId(taskId: string): string {
+export function shortTaskId(taskId: string): string {
   return taskId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12);
 }
 
@@ -180,7 +188,7 @@ export async function prepareTaskWorkspace(
 }
 
 /** 将主仓库顶层的依赖目录软链复用到 worktree；失败仅警告，不阻塞主流程。 */
-function symlinkReusableDeps(repoRoot: string, worktreePath: string): void {
+export function symlinkReusableDeps(repoRoot: string, worktreePath: string): void {
   for (const dep of REUSABLE_DEP_DIRS) {
     const src = path.join(repoRoot, dep);
     const dest = path.join(worktreePath, dep);
@@ -192,6 +200,28 @@ function symlinkReusableDeps(repoRoot: string, worktreePath: string): void {
       fs.symlinkSync(src, dest, 'dir');
     } catch (error) {
       console.warn(`[worktreeManager] 软链复用 ${dep} 失败，跳过:`, error);
+    }
+  }
+}
+
+/**
+ * 摘除 worktree 顶层由我们创建的依赖软链。
+ *
+ * 为什么只删符号链接本身、绝不递归删除目标：
+ * - 这些链接指向主仓库真实的 `node_modules` / `.venv` / `.pnpm-store`；
+ * - `git worktree remove` 会递归清理 worktree 目录，若让 git 顺着链接删除会把主仓库依赖一并删掉；
+ * - 因此必须先在这里 `unlink` 掉链接，再让 git 安全移除剩余内容。
+ */
+export function unlinkReusableDepSymlinks(worktreePath: string): void {
+  for (const dep of REUSABLE_DEP_DIRS) {
+    const dest = path.join(worktreePath, dep);
+    try {
+      const stat = fs.lstatSync(dest);
+      if (stat.isSymbolicLink()) {
+        fs.unlinkSync(dest);
+      }
+    } catch {
+      // 链接不存在或已移除，忽略。
     }
   }
 }
@@ -214,17 +244,7 @@ export async function cleanupTaskWorktree(
   if (commonDir.code !== 0) return;
   const repoRoot = repoRootFromCommonDir(commonDir.stdout.trim());
 
-  for (const dep of REUSABLE_DEP_DIRS) {
-    const dest = path.join(task.worktreePath, dep);
-    try {
-      const stat = fs.lstatSync(dest);
-      if (stat.isSymbolicLink()) {
-        fs.unlinkSync(dest);
-      }
-    } catch {
-      // 链接不存在或已移除，忽略。
-    }
-  }
+  unlinkReusableDepSymlinks(task.worktreePath);
 
   await execGit(['worktree', 'remove', '--force', task.worktreePath], repoRoot);
 

@@ -1,6 +1,7 @@
 import { useMemo, useState, type ReactElement } from 'react';
 
 import { useCrewStore } from '../stores/useCrewStore';
+import { PixelIcon } from './ui/PixelIcon';
 
 interface DiffRow {
   kind: 'hunk' | 'add' | 'del' | 'ctx' | 'meta';
@@ -9,13 +10,10 @@ interface DiffRow {
   text: string;
 }
 
-/**
- * 解析 Unified Diff 为可渲染行。
- *
- * 为什么不直接用 `white-space: pre` 平铺原始文本：
- * - 需求要求带行号/前缀高亮；统一解析后可为 add/del/ctx 行分别标出旧新行号，
- *   同时把 `diff --git`、`index`、`---`、`+++` 等头信息降级为 muted 元信息。
- */
+interface LiveDiffPaneProps {
+  onClose?: () => void;
+}
+
 function parseUnifiedDiff(diff: string): DiffRow[] {
   const lines = diff.split('\n');
   if (lines.length > 0 && lines[lines.length - 1] === '') {
@@ -81,7 +79,7 @@ const ROW_CLASS: Record<DiffRow['kind'], string> = {
   meta: 'diff-meta',
 };
 
-export function LiveDiffPane(): ReactElement {
+export function LiveDiffPane({ onClose }: LiveDiffPaneProps): ReactElement | null {
   const activeTaskId = useCrewStore((state) => state.activeTaskId);
   const tasks = useCrewStore((state) => state.tasks);
   const diffByTask = useCrewStore((state) => state.diffByTask);
@@ -96,103 +94,108 @@ export function LiveDiffPane(): ReactElement {
   const selectedFile = files.find((file) => file.path === selectedPath) ?? files[0] ?? null;
   const rows = useMemo(() => (selectedFile === null ? [] : parseUnifiedDiff(selectedFile.unifiedDiff)), [selectedFile]);
 
-  if (task === undefined || activeTaskId === null) {
-    return (
-      <div className="flex h-full items-center justify-center p-6 text-sm text-[var(--px-muted)]">
-        选择左侧任务后，这里会显示实时代码 Diff 或产物文件列表。
-      </div>
-    );
-  }
+  if (task === undefined || activeTaskId === null) return null;
 
   return (
-    <section className="flex min-h-0 flex-col bg-[var(--px-surface)] xl:col-span-7">
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b-2 border-[var(--px-border)]/30 px-3 py-2">
-        <div className="text-xs font-extrabold text-[var(--px-ink)]">📝 实时代码 Diff / 产物文件</div>
+    <section className="flex min-h-0 flex-1 flex-col bg-[var(--px-surface)]">
+      <div className="px-panel__header">
         <div className="flex items-center gap-2">
-          <span className="font-mono text-xs text-[var(--px-green)]">+{diff?.totalAdditions ?? 0}</span>
-          <span className="font-mono text-xs text-[var(--px-red)]">-{diff?.totalDeletions ?? 0}</span>
+          <span className="text-xs font-extrabold text-[var(--px-ink)]">改动</span>
+          <span className="font-mono text-xs font-bold text-[var(--px-green)]">+{diff?.totalAdditions ?? 0}</span>
+          <span className="font-mono text-xs font-bold text-[var(--px-red)]">−{diff?.totalDeletions ?? 0}</span>
+        </div>
+
+        <div className="flex items-center gap-1">
           <button
+            type="button"
             onClick={() => void refreshDiff()}
-            className="px-btn bg-[var(--px-surface-2)] px-2 py-1 text-xs font-bold"
+            title="刷新"
+            className="px-btn px-btn--ghost px-btn--icon h-6 w-6"
           >
-            🔄 刷新
+            <PixelIcon name="refresh" size={12} />
           </button>
+          {onClose !== undefined ? (
+            <button
+              type="button"
+              onClick={onClose}
+              title="收起"
+              className="px-btn px-btn--ghost px-btn--icon h-6 w-6"
+            >
+              <PixelIcon name="close" size={11} />
+            </button>
+          ) : null}
         </div>
       </div>
 
-      {diff?.isGitRepo === true ? (
+      {diff !== undefined && !diff.isGitRepo ? (
+        <div className="flex shrink-0 items-center gap-1.5 border-b border-[var(--px-line)] bg-[var(--px-bg)] px-3 py-1.5 text-xs">
+          <PixelIcon name="folder" size={12} className="text-[var(--px-muted)]" />
+          <span className="min-w-0 truncate font-mono text-[11px] text-[var(--px-muted)]">
+            {task.targetDir}
+          </span>
+        </div>
+      ) : null}
+
+      {files.length > 0 ? (
         <>
-          {files.length > 0 ? (
-            <div className="flex shrink-0 flex-wrap gap-1.5 border-b-2 border-[var(--px-border)]/30 px-3 py-2">
-              {files.map((file) => {
-                const active = file.path === selectedFile?.path;
-                return (
-                  <button
-                    key={file.path}
-                    onClick={() => setSelectedPath(file.path)}
-                    className={`rounded border px-2 py-1 font-mono text-xs ${
-                      active
-                        ? 'border-[var(--px-border)] bg-[var(--px-ink)] font-bold text-[var(--px-gold)]'
-                        : 'border-[var(--px-border)]/40 bg-[var(--px-bg)] text-[var(--px-ink)]'
-                    }`}
-                  >
-                    {file.path.split('/').pop() ?? file.path}{' '}
-                    <span className="text-[var(--px-green)]">+{file.additions}</span>/
-                    <span className="text-[var(--px-red)]">-{file.deletions}</span>
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <div className="flex flex-1 items-center justify-center p-6 text-center text-sm text-[var(--px-muted)]">
-              当前隔离 worktree 无改动。
-              {task.worktreePath !== null ? (
-                <span className="mt-1 block font-mono text-xs">worktree: {task.worktreePath}</span>
-              ) : null}
-            </div>
-          )}
+          <div className="px-scroll flex shrink-0 flex-wrap gap-1.5 border-b border-[var(--px-line)] px-3 py-2">
+            {files.map((file) => {
+              const active = file.path === selectedFile?.path;
+              return (
+                <button
+                  key={file.path}
+                  type="button"
+                  onClick={() => setSelectedPath(file.path)}
+                  className={`rounded-[4px] border px-2 py-0.5 font-mono text-xs transition ${
+                    active
+                      ? 'border-[var(--px-border)] bg-[var(--px-ink)] font-bold text-[var(--px-gold)]'
+                      : 'border-[var(--px-line)] bg-[var(--px-bg)] text-[var(--px-ink)] hover:border-[var(--px-border)]'
+                  }`}
+                >
+                  {file.path.split('/').pop() ?? file.path}{' '}
+                  <span className="text-[var(--px-green)]">+{file.additions}</span>/
+                  <span className="text-[var(--px-red)]">-{file.deletions}</span>
+                </button>
+              );
+            })}
+          </div>
 
           {selectedFile !== null ? (
-            <div className="min-h-0 flex-1 overflow-auto bg-white">
-              {rows.map((row, index) => {
-                const className = ROW_CLASS[row.kind];
-                return (
-                  <div
-                    key={`${row.kind}-${index}-${row.text.slice(0, 24)}`}
-                    className={`flex whitespace-pre px-3 py-0.5 font-mono text-xs leading-relaxed ${className}`}
-                  >
-                    <span className="w-10 shrink-0 select-none pr-2 text-right text-[var(--px-muted)]">
-                      {row.oldLine ?? ''}
-                    </span>
-                    <span className="w-10 shrink-0 select-none pr-2 text-right text-[var(--px-muted)]">
-                      {row.newLine ?? ''}
-                    </span>
-                    <span className="min-w-0 flex-1">{row.text}</span>
-                  </div>
-                );
-              })}
+            <div className="px-scroll min-h-0 flex-1 overflow-auto bg-white">
+              {rows.map((row, index) => (
+                <div
+                  key={`${row.kind}-${index}-${row.text.slice(0, 24)}`}
+                  className={`flex whitespace-pre px-3 py-0.5 font-mono text-xs leading-relaxed ${ROW_CLASS[row.kind]}`}
+                >
+                  <span className="w-9 shrink-0 select-none pr-2 text-right text-[var(--px-muted)]">
+                    {row.oldLine ?? ''}
+                  </span>
+                  <span className="w-9 shrink-0 select-none pr-2 text-right text-[var(--px-muted)]">
+                    {row.newLine ?? ''}
+                  </span>
+                  <span className="min-w-0 flex-1">{row.text}</span>
+                </div>
+              ))}
             </div>
           ) : null}
         </>
+      ) : diff?.isGitRepo === false && (diff.workspaceFiles ?? []).length > 0 ? (
+        <div className="px-scroll min-h-0 flex-1 overflow-y-auto p-3">
+          <div className="mb-2 text-[11px] font-bold text-[var(--px-muted)]">目录已有文件（无新改动）</div>
+          <ul className="space-y-1">
+            {(diff.workspaceFiles ?? []).map((file) => (
+              <li
+                key={file}
+                className="rounded border border-[var(--px-line)] bg-white px-2.5 py-1.5 font-mono text-xs"
+              >
+                {file}
+              </li>
+            ))}
+          </ul>
+        </div>
       ) : (
-        <div className="min-h-0 flex-1 overflow-y-auto p-3">
-          <div className="mb-2 rounded border-2 border-[var(--px-border)]/40 bg-[var(--px-bg)] px-2.5 py-2 text-xs font-bold">
-            📁 非 Git 工作区 · 目录文件清单
-            <span className="mt-0.5 block font-mono text-xs font-normal text-[var(--px-muted)]">{task.targetDir}</span>
-          </div>
-          {(diff?.workspaceFiles ?? []).length === 0 ? (
-            <div className="rounded-md border-2 border-dashed border-[var(--px-border)]/40 p-4 text-center text-xs text-[var(--px-muted)]">
-              未扫描到产物文件。
-            </div>
-          ) : (
-            <ul className="space-y-1">
-              {(diff?.workspaceFiles ?? []).map((file) => (
-                <li key={file} className="rounded border border-[var(--px-border)]/25 bg-white px-2.5 py-1.5 font-mono text-xs">
-                  {file}
-                </li>
-              ))}
-            </ul>
-          )}
+        <div className="flex flex-1 items-center justify-center p-6 text-center text-xs text-[var(--px-muted)]">
+          暂无改动
         </div>
       )}
     </section>

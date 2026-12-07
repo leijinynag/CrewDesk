@@ -1,10 +1,14 @@
 import { useEffect, type ReactElement } from 'react';
 
-import { LiveDiffPane } from './components/LiveDiffPane';
+import { ChatDock } from './components/chat/ChatDock';
+import { DiffDrawer } from './components/DiffDrawer';
+import { ContextSwitchModal } from './components/modals/ContextSwitchModal';
+import { TeamConfigModal } from './components/modals/TeamConfigModal';
 import { NewTaskModal } from './components/NewTaskModal';
-import { NodeStreamPane } from './components/NodeStreamPane';
+import { OfficeScene } from './components/office/OfficeScene';
 import { TaskSidebar } from './components/TaskSidebar';
 import { TopBar } from './components/TopBar';
+import { PixelIcon } from './components/ui/PixelIcon';
 import { useCrewStore } from './stores/useCrewStore';
 
 export default function App(): ReactElement {
@@ -23,46 +27,71 @@ export default function App(): ReactElement {
   }, [bootstrap, dispose]);
 
   return (
-    <div className="theme-pixel flex min-h-screen flex-col lg:flex-row">
+    <div className="theme-pixel flex flex-col lg:flex-row">
       <TaskSidebar />
 
-      <main className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <TopBar />
+      <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+        <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          <TopBar />
 
-        {errorBanner !== null ? (
-          <div className="flex items-start justify-between gap-2 border-b-2 border-[var(--px-border)] bg-[var(--px-red)] px-4 py-2 text-xs font-bold text-white">
-            <span className="min-w-0 flex-1 whitespace-pre-wrap">{errorBanner}</span>
-            <button onClick={clearError} className="shrink-0 rounded border border-white/50 px-1.5 font-bold">
-              ✕
-            </button>
-          </div>
-        ) : null}
-
-        {activeTaskId === null ? (
-          <section className="flex flex-1 items-center justify-center p-6">
-            <div className="px-card max-w-md p-6 text-center">
-              <div className="text-3xl">🏢</div>
-              <h1 className="mt-2 text-lg font-extrabold text-[var(--px-maroon)]">CrewDesk 单 Agent 极简工作台</h1>
-              <p className="mt-2 text-xs leading-relaxed text-[var(--px-muted)]">
-                默认隐藏多人办公室舞台，保持高频 Coding 效率。创建任务后，这里会实时展示对话流与代码 Diff。
-              </p>
+          {errorBanner !== null ? (
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b-2 border-[var(--px-border)] bg-[var(--px-red)] px-3 py-1.5 text-xs font-bold text-white">
+              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                <PixelIcon name="alert" size={13} />
+                <span className="min-w-0 truncate">{errorBanner}</span>
+              </div>
               <button
-                onClick={openNewTaskModal}
-                className="px-btn mt-4 bg-[var(--px-gold)] px-4 py-2 text-sm font-extrabold text-[var(--px-ink)]"
+                type="button"
+                onClick={clearError}
+                aria-label="关闭错误提示"
+                className="rounded border border-white/40 p-0.5 hover:bg-white/15"
               >
-                + 创建第一个任务
+                <PixelIcon name="close" size={10} />
               </button>
             </div>
-          </section>
-        ) : (
-          <div className="grid min-h-0 flex-1 grid-cols-1 xl:grid-cols-12">
-            <NodeStreamPane />
-            <LiveDiffPane />
-          </div>
-        )}
-      </main>
+          ) : null}
+
+          {activeTaskId === null ? (
+            <section className="office-floor-grid flex flex-1 items-center justify-center p-6">
+              <div className="px-panel flex flex-col items-center px-8 py-7 text-center">
+                {/* 复古空办公室插画 */}
+                <svg width="108" height="64" viewBox="0 0 108 64" aria-hidden="true">
+                  <rect x="6" y="6" width="96" height="40" rx="4" fill="#EFE5D4" stroke="#3B2D26" strokeWidth="2" />
+                  <rect x="14" y="12" width="28" height="18" rx="2" fill="#BFE4FA" stroke="#3B2D26" strokeWidth="1.6" />
+                  <line x1="28" y1="12" x2="28" y2="30" stroke="#3B2D26" strokeWidth="1.4" />
+                  <rect x="52" y="14" width="42" height="14" rx="2" fill="#FFFDF8" stroke="#3B2D26" strokeWidth="1.6" />
+                  <rect x="57" y="19" width="18" height="3" fill="#7A1E2C" opacity="0.6" />
+                  <rect x="20" y="42" width="68" height="10" rx="2" fill="#C99E6B" stroke="#3B2D26" strokeWidth="2" />
+                  <rect x="26" y="52" width="7" height="8" fill="#9A7248" stroke="#3B2D26" strokeWidth="1.5" />
+                  <rect x="75" y="52" width="7" height="8" fill="#9A7248" stroke="#3B2D26" strokeWidth="1.5" />
+                  <rect x="44" y="30" width="20" height="12" rx="1.5" fill="#3B2D26" />
+                  <rect x="46" y="32" width="16" height="8" fill="#1E293B" />
+                  <rect x="49" y="35" width="7" height="2" fill="#F4C95D" />
+                </svg>
+                <button
+                  type="button"
+                  onClick={openNewTaskModal}
+                  className="px-btn px-btn--gold mt-4 px-4 py-2 text-xs font-extrabold"
+                >
+                  <PixelIcon name="plus" size={12} />
+                  新建任务
+                </button>
+              </div>
+            </section>
+          ) : (
+            <>
+              <OfficeScene />
+              <ChatDock />
+            </>
+          )}
+        </main>
+
+        <DiffDrawer />
+      </div>
 
       <NewTaskModal />
+      <TeamConfigModal />
+      <ContextSwitchModal />
     </div>
   );
 }

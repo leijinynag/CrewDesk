@@ -1,4 +1,5 @@
 import {
+  EngineModelOptionSchema,
   EngineProfileSchema,
   EngineStatusSchema,
   HandoffBundleSchema,
@@ -77,6 +78,10 @@ function mapEngine(row: Record<string, SqlOutputValue>): EngineProfile {
       status: str(row.status),
       version: nullableStr(row.version) ?? undefined,
       avatarKey: str(row.avatar_key),
+      models:
+        row.models_json === null || row.models_json === undefined
+          ? undefined
+          : parseJson(row.models_json),
     },
     'EngineProfile',
   );
@@ -98,6 +103,8 @@ function mapTask(row: Record<string, SqlOutputValue>): Task {
       defaultModel: nullableStr(row.default_model),
       status: str(row.status),
       plan: row.plan_json === null || row.plan_json === undefined ? null : parseJson(row.plan_json),
+      multiAgentConfig: row.config_json === null || row.config_json === undefined ? null : parseJson(row.config_json),
+      reviewResult: row.review_json === null || row.review_json === undefined ? null : parseJson(row.review_json),
       reportPath: nullableStr(row.report_path),
       createdAt: num(row.created_at),
       updatedAt: num(row.updated_at),
@@ -213,6 +220,14 @@ function taskPatchToAssignments(patch: TaskPatch): { assignments: string[]; para
     assignments.push('plan_json = ?');
     params.push(patch.plan === null ? null : JSON.stringify(patch.plan));
   }
+  if (patch.multiAgentConfig !== undefined) {
+    assignments.push('config_json = ?');
+    params.push(patch.multiAgentConfig === null ? null : JSON.stringify(patch.multiAgentConfig));
+  }
+  if (patch.reviewResult !== undefined) {
+    assignments.push('review_json = ?');
+    params.push(patch.reviewResult === null ? null : JSON.stringify(patch.reviewResult));
+  }
   if (patch.reportPath !== undefined) {
     assignments.push('report_path = ?');
     params.push(patch.reportPath);
@@ -324,8 +339,8 @@ export class CrewRepositories {
       .prepare(
         `INSERT INTO engine_profiles (
           id, adapter_type, display_name, binary_path, default_model,
-          extra_args_json, status, version, avatar_key
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          extra_args_json, status, version, avatar_key, models_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           adapter_type = excluded.adapter_type,
           display_name = excluded.display_name,
@@ -334,7 +349,8 @@ export class CrewRepositories {
           extra_args_json = excluded.extra_args_json,
           status = excluded.status,
           version = excluded.version,
-          avatar_key = excluded.avatar_key`,
+          avatar_key = excluded.avatar_key,
+          models_json = COALESCE(excluded.models_json, engine_profiles.models_json)`,
       )
       .run(
         validated.id,
@@ -346,16 +362,28 @@ export class CrewRepositories {
         validated.status,
         validated.version ?? null,
         validated.avatarKey,
+        validated.models === undefined ? null : JSON.stringify(validated.models),
       );
     return validated;
   }
 
-  updateEngineProbe(id: string, status: EngineStatus, version?: string): void {
+  updateEngineProbe(
+    id: string,
+    status: EngineStatus,
+    version?: string,
+    models?: EngineProfile['models'],
+  ): void {
     const validatedStatus = parseOrThrow(EngineStatusSchema, status, 'EngineStatus');
-    // version 未传入时保留旧值，避免探测失败时把已有版本号清空。
+    const validatedModels =
+      models === undefined
+        ? null
+        : JSON.stringify(parseOrThrow(EngineModelOptionSchema.array(), models, 'EngineModels'));
+    // version / models 未传入时保留旧值，避免探测失败时把已有信息清空。
     this.db.raw
-      .prepare('UPDATE engine_profiles SET status = ?, version = COALESCE(?, version) WHERE id = ?')
-      .run(validatedStatus, version ?? null, id);
+      .prepare(
+        'UPDATE engine_profiles SET status = ?, version = COALESCE(?, version), models_json = COALESCE(?, models_json) WHERE id = ?',
+      )
+      .run(validatedStatus, version ?? null, validatedModels, id);
   }
 
   // ------------------------------------------------------------------
@@ -379,8 +407,8 @@ export class CrewRepositories {
         `INSERT INTO tasks (
           id, title, target_dir, is_git_repo, worktree_path, branch_name,
           orchestration_mode, auto_approve_plan, default_engine_id, default_model,
-          status, plan_json, report_path, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          status, plan_json, config_json, review_json, report_path, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         validated.id,
@@ -395,6 +423,8 @@ export class CrewRepositories {
         validated.defaultModel,
         validated.status,
         validated.plan === null ? null : JSON.stringify(validated.plan),
+        validated.multiAgentConfig === null ? null : JSON.stringify(validated.multiAgentConfig),
+        validated.reviewResult === null ? null : JSON.stringify(validated.reviewResult),
         validated.reportPath,
         validated.createdAt,
         validated.updatedAt,

@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 import {
@@ -11,19 +12,36 @@ import {
   type DiffSnapshot,
   type Task,
 } from '@crewdesk/shared';
+import { z } from 'zod';
 
 import type { TaskEventBus } from '../events/eventBus.js';
 
 /**
  * 实时 Diff 计算与监听器。
  *
- * 目标：把 Agent 在隔离 worktree 里的改动压缩成前端可渲染的 Unified Diff 快照，
- * 通过 `fs.watch` + 防抖 + 指纹去重，避免高频文件变更刷屏式推事件。
+ * 目标：
+ * - Git 模式：基于 `git status` + `git diff HEAD` 生成准确 Unified Diff（兼容带空格/中文路径与空提交仓库）；
+ * - 非 Git 模式：对比任务创建时冻结的目录基线快照，同样算出真实的增删行数与 Unified Diff，
+ *   不污染用户目录（基线保存在 `~/.crewdesk/baselines/`）。
  */
 
 const IGNORED_GIT_PATHS = ['.crewdesk/', 'node_modules/', '.venv/', '.pnpm-store/'];
 const REUSABLE_DEP_DIRS = new Set(['node_modules', '.venv', '.pnpm-store']);
 const NON_GIT_IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', '.crewdesk']);
+const MAX_DIFF_FILE_BYTES = 200 * 1024;
+
+const NonGitBaselineEntrySchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('text'), content: z.string() }),
+  z.object({ kind: z.literal('binary'), size: z.number().int().nonnegative() }),
+]);
+
+const NonGitBaselineSchema = z.object({
+  capturedAt: z.number().int().nonnegative(),
+  files: z.record(z.string(), NonGitBaselineEntrySchema),
+});
+
+type NonGitBaseline = z.infer<typeof NonGitBaselineSchema>;
+type NonGitBaselineEntry = z.infer<typeof NonGitBaselineEntrySchema>;
 
 interface GitExecResult {
   code: number | null;
@@ -58,7 +76,20 @@ function isIgnoredGitPath(filePath: string): boolean {
   return IGNORED_GIT_PATHS.some((prefix) => normalized === prefix.slice(0, -1) || normalized.startsWith(prefix));
 }
 
-/** 解析 `git status --porcelain=v1 -uall` 的单行，返回状态与文件路径。 */
+function unquoteGitPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (typeof parsed === 'string') return parsed;
+    } catch {
+      return trimmed.slice(1, -1);
+    }
+  }
+  return trimmed;
+}
+
+/** 解析 `git status --porcelain=v1 -uall` 的单行，返回状态与去引号后的文件路径。 */
 function parsePorcelainLine(line: string): { status: DiffFileStatus | 'untracked' | null; filePath: string } | null {
   if (line.length < 4) return null;
 
@@ -67,18 +98,18 @@ function parsePorcelainLine(line: string): { status: DiffFileStatus | 'untracked
   const rest = line.slice(3);
 
   if (x === '?' && y === '?') {
-    const filePath = rest.trim();
+    const filePath = unquoteGitPath(rest);
     if (filePath.length === 0) return null;
     return { status: 'untracked', filePath };
   }
 
-  // 重命名格式：`R  old -> new`，统一取箭头右侧的新路径。
-  let filePath = rest;
+  // 重命名格式：`R  old -> new`，统一取箭头右侧的新路径并去掉可能的引号。
+  let targetRaw = rest;
   const arrowIndex = rest.indexOf(' -> ');
   if (arrowIndex >= 0) {
-    filePath = rest.slice(arrowIndex + 4);
+    targetRaw = rest.slice(arrowIndex + 4);
   }
-  filePath = filePath.trim();
+  const filePath = unquoteGitPath(targetRaw);
   if (filePath.length === 0) return null;
 
   if (x === 'R' || y === 'R') return { status: 'renamed', filePath };
@@ -107,12 +138,20 @@ function countUnifiedDiffStats(unifiedDiff: string): { additions: number; deleti
   return { additions, deletions };
 }
 
-/** 读取未跟踪新文件内容并拼装标准 unified diff；二进制 / 超大文件生成占位说明而非爆内存。 */
-function buildUntrackedDiff(cwd: string, filePath: string): { unifiedDiff: string; additions: number } {
+function splitLinesPreserveCount(content: string): string[] {
+  const rawLines = content.split('\n');
+  if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') {
+    rawLines.pop();
+  }
+  return rawLines;
+}
+
+/** 读取新增 / 未跟踪文件内容并拼装标准 unified diff；二进制 / 超大文件生成占位说明而非爆内存。 */
+function buildAddedFileDiff(cwd: string, filePath: string): { unifiedDiff: string; additions: number } {
   const absolute = path.join(cwd, filePath);
   try {
     const stat = fs.statSync(absolute);
-    const isLikelyBinary = stat.size > 200 * 1024;
+    const isLikelyBinary = stat.size > MAX_DIFF_FILE_BYTES;
 
     const buffer = fs.readFileSync(absolute);
     const containsNul = buffer.includes(0);
@@ -124,22 +163,161 @@ function buildUntrackedDiff(cwd: string, filePath: string): { unifiedDiff: strin
       };
     }
 
-    const content = buffer.toString('utf8');
-    const rawLines = content.split('\n');
-    // 去掉因末尾换行符产生的空字符串，保持行数与文本编辑器一致。
-    if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') {
-      rawLines.pop();
-    }
-
+    const rawLines = splitLinesPreserveCount(buffer.toString('utf8'));
     const additions = rawLines.length;
     const body = rawLines.map((line) => `+${line}`).join('\n');
     const unifiedDiff = `--- /dev/null\n+++ b/${filePath}\n@@ -0,0 +1,${additions} @@\n${body}${body.length > 0 ? '\n' : ''}`;
 
     return { unifiedDiff, additions };
   } catch (error) {
-    // 文件在读取窗口内被删除时，退化为空 diff。
-    console.warn(`[diffWatcher] 读取未跟踪文件 ${filePath} 失败:`, error);
+    console.warn(`[diffWatcher] 读取新增文件 ${filePath} 失败:`, error);
     return { unifiedDiff: `--- /dev/null\n+++ b/${filePath}\n@@ -0,0 +0,0 @@\n`, additions: 0 };
+  }
+}
+
+function buildDeletedFileDiff(filePath: string, entry: NonGitBaselineEntry): { unifiedDiff: string; deletions: number } {
+  if (entry.kind === 'binary') {
+    return {
+      unifiedDiff: `--- a/${filePath}\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-[二进制或超大文件已删除]\n`,
+      deletions: 1,
+    };
+  }
+  const lines = splitLinesPreserveCount(entry.content);
+  const deletions = lines.length;
+  const body = lines.map((line) => `-${line}`).join('\n');
+  const unifiedDiff = `--- a/${filePath}\n+++ /dev/null\n@@ -1,${deletions} +0,0 @@\n${body}${body.length > 0 ? '\n' : ''}`;
+  return { unifiedDiff, deletions };
+}
+
+function readEntryForFile(absPath: string): NonGitBaselineEntry | null {
+  try {
+    const stat = fs.statSync(absPath);
+    if (!stat.isFile()) return null;
+    if (stat.size > MAX_DIFF_FILE_BYTES) {
+      return { kind: 'binary', size: stat.size };
+    }
+    const buffer = fs.readFileSync(absPath);
+    if (buffer.includes(0)) {
+      return { kind: 'binary', size: stat.size };
+    }
+    return { kind: 'text', content: buffer.toString('utf8') };
+  } catch {
+    return null;
+  }
+}
+
+function rewriteNoIndexHeaders(rawDiff: string, relPath: string): string {
+  const lines = rawDiff.split('\n');
+  const out: string[] = [];
+  for (const line of lines) {
+    if (line.startsWith('diff --git ')) {
+      out.push(`diff --git a/${relPath} b/${relPath}`);
+      continue;
+    }
+    if (line.startsWith('--- ')) {
+      out.push(`--- a/${relPath}`);
+      continue;
+    }
+    if (line.startsWith('+++ ')) {
+      out.push(`+++ b/${relPath}`);
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
+async function buildModifiedNonGitDiff(
+  cwd: string,
+  relPath: string,
+  baselineEntry: NonGitBaselineEntry,
+  currentEntry: NonGitBaselineEntry,
+): Promise<{ unifiedDiff: string; additions: number; deletions: number } | null> {
+  if (baselineEntry.kind === 'text' && currentEntry.kind === 'text') {
+    if (baselineEntry.content === currentEntry.content) return null;
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crewdesk-nogit-diff-'));
+    const oldTmp = path.join(tmpDir, 'old');
+    const newTmp = path.join(tmpDir, 'new');
+    try {
+      fs.writeFileSync(oldTmp, baselineEntry.content, 'utf8');
+      fs.writeFileSync(newTmp, currentEntry.content, 'utf8');
+      const diffResult = await execGit(
+        ['diff', '--no-index', '--no-color', '--unified=3', '--', oldTmp, newTmp],
+        cwd,
+      );
+      if (diffResult.code === 0) return null;
+      const unifiedDiff = rewriteNoIndexHeaders(diffResult.stdout, relPath);
+      const { additions, deletions } = countUnifiedDiffStats(unifiedDiff);
+      return { unifiedDiff, additions, deletions };
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  if (baselineEntry.kind === 'binary' && currentEntry.kind === 'binary' && baselineEntry.size === currentEntry.size) {
+    return null;
+  }
+
+  return {
+    unifiedDiff: `--- a/${relPath}\n+++ b/${relPath}\n@@ -1,1 +1,1 @@\n-[二进制或超大文件已替换]\n+[二进制或超大文件已替换]\n`,
+    additions: 1,
+    deletions: 1,
+  };
+}
+
+/** 非 Git 基线持久化目录（可通过 `CREWDESK_BASELINE_DIR` 覆盖便于测试隔离）。 */
+export function getNonGitBaselinesDir(): string {
+  return process.env.CREWDESK_BASELINE_DIR ?? path.join(os.homedir(), '.crewdesk', 'baselines');
+}
+
+function baselineFilePath(taskId: string): string {
+  const safeId = taskId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return path.join(getNonGitBaselinesDir(), `${safeId}.json`);
+}
+
+/** 冻结非 Git 任务启动前的工作区基线快照；若已存在则不覆盖。 */
+export function captureNonGitBaseline(taskId: string, targetDir: string): void {
+  const file = baselineFilePath(taskId);
+  if (fs.existsSync(file)) return;
+
+  const workspaceFiles = scanWorkspaceFiles(targetDir);
+  const entries: Record<string, NonGitBaselineEntry> = {};
+  for (const rel of workspaceFiles) {
+    const entry = readEntryForFile(path.join(targetDir, rel));
+    if (entry !== null) {
+      entries[rel] = entry;
+    }
+  }
+
+  const baseline: NonGitBaseline = { capturedAt: Date.now(), files: entries };
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(baseline), 'utf8');
+}
+
+/** 删除任务时一并清理其非 Git 基线快照文件。 */
+export function cleanupNonGitBaseline(taskId: string): void {
+  const file = baselineFilePath(taskId);
+  try {
+    if (fs.existsSync(file)) {
+      fs.unlinkSync(file);
+    }
+  } catch {
+    // 清理失败不阻断任务删除。
+  }
+}
+
+function loadNonGitBaseline(taskId: string): NonGitBaseline {
+  const file = baselineFilePath(taskId);
+  if (!fs.existsSync(file)) {
+    return { capturedAt: 0, files: {} };
+  }
+  try {
+    const raw: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const parsed = NonGitBaselineSchema.safeParse(raw);
+    return parsed.success ? parsed.data : { capturedAt: 0, files: {} };
+  } catch {
+    return { capturedAt: 0, files: {} };
   }
 }
 
@@ -183,8 +361,8 @@ function scanWorkspaceFiles(targetDir: string): string[] {
 /**
  * 计算任务当前的 Diff 快照。
  *
- * - Git 模式：基于 `git status` + `git diff HEAD` 生成准确 Unified Diff；
- * - 非 Git 模式：返回浅层 `workspaceFiles` 列表，`files` 恒为空。
+ * - Git 模式：基于 `git status` + `git diff HEAD` 生成准确 Unified Diff（空提交仓库回退 `--cached` 或整文件）；
+ * - 非 Git 模式：与启动基线快照对比，同样输出精确增删行数与 Unified Diff，并附带 `workspaceFiles`。
  */
 export async function computeDiffSnapshot(
   task: Pick<Task, 'id' | 'isGitRepo' | 'targetDir' | 'worktreePath'>,
@@ -193,7 +371,11 @@ export async function computeDiffSnapshot(
 
   if (task.isGitRepo && task.worktreePath) {
     const cwd = task.worktreePath;
-    const statusResult = await execGit(['status', '--porcelain=v1', '-uall'], cwd);
+    const [statusResult, headCheck] = await Promise.all([
+      execGit(['-c', 'core.quotePath=false', 'status', '--porcelain=v1', '-uall'], cwd),
+      execGit(['rev-parse', '--verify', 'HEAD'], cwd),
+    ]);
+    const hasHead = headCheck.code === 0;
     const lines =
       statusResult.code === 0
         ? statusResult.stdout.split('\n').map((line) => line.trimEnd()).filter((line) => line.length > 0)
@@ -207,7 +389,7 @@ export async function computeDiffSnapshot(
       if (isIgnoredGitPath(parsed.filePath)) continue;
 
       if (parsed.status === 'untracked') {
-        const { unifiedDiff, additions } = buildUntrackedDiff(cwd, parsed.filePath);
+        const { unifiedDiff, additions } = buildAddedFileDiff(cwd, parsed.filePath);
         files.push({
           path: parsed.filePath,
           status: 'untracked',
@@ -218,8 +400,20 @@ export async function computeDiffSnapshot(
         continue;
       }
 
-      const diffResult = await execGit(['diff', 'HEAD', '--', parsed.filePath], cwd);
-      const unifiedDiff = diffResult.code === 0 ? diffResult.stdout : '';
+      let unifiedDiff = '';
+      if (hasHead) {
+        const diffResult = await execGit(['diff', '--no-color', 'HEAD', '--', parsed.filePath], cwd);
+        unifiedDiff = diffResult.code === 0 ? diffResult.stdout : '';
+      } else {
+        const cachedResult = await execGit(['diff', '--no-color', '--cached', '--', parsed.filePath], cwd);
+        unifiedDiff = cachedResult.code === 0 ? cachedResult.stdout : '';
+      }
+
+      if (unifiedDiff.length === 0 && (parsed.status === 'added' || parsed.status === 'modified')) {
+        const fallback = buildAddedFileDiff(cwd, parsed.filePath);
+        unifiedDiff = fallback.unifiedDiff;
+      }
+
       const { additions, deletions } = countUnifiedDiffStats(unifiedDiff);
 
       files.push({
@@ -249,15 +443,63 @@ export async function computeDiffSnapshot(
   }
 
   const workspaceFiles = scanWorkspaceFiles(task.targetDir);
+  const baseline = loadNonGitBaseline(task.id);
+  const currentSet = new Set(workspaceFiles);
+  const files: DiffFile[] = [];
+
+  for (const rel of workspaceFiles) {
+    const baseEntry = baseline.files[rel];
+    if (baseEntry === undefined) {
+      const { unifiedDiff, additions } = buildAddedFileDiff(task.targetDir, rel);
+      files.push({
+        path: rel,
+        status: 'added',
+        additions,
+        deletions: 0,
+        unifiedDiff,
+      });
+      continue;
+    }
+
+    const curEntry = readEntryForFile(path.join(task.targetDir, rel));
+    if (curEntry === null) continue;
+    const mod = await buildModifiedNonGitDiff(task.targetDir, rel, baseEntry, curEntry);
+    if (mod !== null) {
+      files.push({
+        path: rel,
+        status: 'modified',
+        additions: mod.additions,
+        deletions: mod.deletions,
+        unifiedDiff: mod.unifiedDiff,
+      });
+    }
+  }
+
+  for (const [rel, baseEntry] of Object.entries(baseline.files)) {
+    if (currentSet.has(rel)) continue;
+    const del = buildDeletedFileDiff(rel, baseEntry);
+    files.push({
+      path: rel,
+      status: 'deleted',
+      additions: 0,
+      deletions: del.deletions,
+      unifiedDiff: del.unifiedDiff,
+    });
+  }
+
+  files.sort((a, b) => a.path.localeCompare(b.path));
+  const totalAdditions = files.reduce((sum, file) => sum + file.additions, 0);
+  const totalDeletions = files.reduce((sum, file) => sum + file.deletions, 0);
+
   return parseOrThrow(
     DiffSnapshotSchema,
     {
       taskId: task.id,
       isGitRepo: false,
       generatedAt,
-      totalAdditions: 0,
-      totalDeletions: 0,
-      files: [],
+      totalAdditions,
+      totalDeletions,
+      files,
       workspaceFiles,
     },
     'DiffSnapshot',
@@ -273,16 +515,14 @@ function fingerprintOf(snapshot: DiffSnapshot): string {
   for (const file of snapshot.files) {
     hash.update(file.unifiedDiff);
   }
+  for (const wsFile of snapshot.workspaceFiles ?? []) {
+    hash.update(`|ws:${wsFile}`);
+  }
   return hash.digest('hex');
 }
 
 /**
  * Diff 监听管理器。
- *
- * 为什么必须防抖 + 指纹去重：
- * - Agent 一次写文件会触发多次 `fs.watch` 回调，若每次都算 diff 并推 SSE 会造成刷屏；
- * - 防抖把同一轮密集变更合并成一次计算；指纹去重确保内容真的变化时才推送，
- *   避免“算出来一样”的重复事件打断前端渲染。
  */
 export class DiffWatcherManager {
   private readonly debounceMs: number;
@@ -310,14 +550,13 @@ export class DiffWatcherManager {
 
     if (!fs.existsSync(watchDir)) return;
 
-    const watcher = fs.watch(watchDir, { recursive: true }, (eventType, filename) => {
+    const watcher = fs.watch(watchDir, { recursive: true }, (_eventType, filename) => {
       const name = filename === null ? '' : String(filename);
       if (isIgnoredWatchPath(name)) return;
 
       this.scheduleRefresh(task.id);
     });
 
-    // fs.watch 在目录被删除等场景会 emit error；必须挂监听器避免未处理异常打崩 Daemon。
     watcher.on('error', () => {
       // 目录可能正在被 worktree 清理，静默忽略并保留 watcher，等待下次调用清理。
     });
@@ -338,11 +577,9 @@ export class DiffWatcherManager {
     this.fingerprints.set(task.id, fingerprint);
 
     const summary =
-      snapshot.isGitRepo && snapshot.files.length > 0
+      snapshot.files.length > 0
         ? `${snapshot.files.length} 个文件变更，+${snapshot.totalAdditions} -${snapshot.totalDeletions}`
-        : snapshot.files.length > 0
-          ? `${snapshot.files.length} 个文件变更`
-          : '工作区无变更';
+        : '工作区无变更';
 
     this.eventBus.publish({
       taskId: task.id,
@@ -399,7 +636,6 @@ export class DiffWatcherManager {
       this.debounceTimers.delete(taskId);
       const task = this.taskCache.get(taskId);
       if (task === undefined) return;
-      // 防抖回调异步触发，捕获错误避免成为未处理 Promise 拒绝。
       void this.refreshNow(task).catch((error) => {
         console.error(`[diffWatcher] 任务 ${taskId} diff 刷新失败:`, error);
       });

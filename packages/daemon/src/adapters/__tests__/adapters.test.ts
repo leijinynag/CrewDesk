@@ -5,6 +5,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import {
+  isQuotaErrorText,
   type AgentAdapter,
   type AgentRunResult,
   type AdapterParseContext,
@@ -32,7 +33,14 @@ interface RunOutcome {
 async function runAdapter(
   adapter: AgentAdapter,
   binaryPath: string,
-  options: { prompt?: string; sessionId?: string; model?: string; signal?: AbortSignal } = {},
+  options: {
+    prompt?: string;
+    sessionId?: string;
+    sessionDir?: string;
+    ephemeralSession?: boolean;
+    model?: string;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<RunOutcome> {
   const events: NormalizedEventDraft[] = [];
   const result = await adapter.run({
@@ -44,6 +52,8 @@ async function runAdapter(
     binaryPath,
     model: options.model,
     sessionId: options.sessionId,
+    sessionDir: options.sessionDir,
+    ephemeralSession: options.ephemeralSession,
     signal: options.signal ?? new AbortController().signal,
     onEvent: (event) => events.push(event),
   });
@@ -217,6 +227,11 @@ describe('ClaudeAdapter 纯解析函数', () => {
     expect(parsed.quotaExceeded).toBe(true);
     expect(parsed.events[0]?.type).toBe('node.quota_exceeded');
   });
+
+  it('isQuotaErrorText 不把 UUID 中的 4290 误判为 429 限流', () => {
+    expect(isQuotaErrorText("Warning: No session '402b0214-cf72-4290-b976-1c550dafbbfe'")).toBe(false);
+    expect(isQuotaErrorText('HTTP 429 too many requests')).toBe(true);
+  });
 });
 
 describe('适配器端到端 Mock 子进程', () => {
@@ -281,11 +296,14 @@ process.stdin.on('end', () => {
     expect(events.some((event) => event.type === 'node.quota_exceeded')).toBe(true);
   });
 
-  it('PiAdapter 收到 agent_end 后优雅结束 stdin 并收敛', async () => {
+  it('PiAdapter 收到 agent_end 后优雅结束 stdin 并收敛，且默认持久化并返回 sessionId', async () => {
     const captureFile = path.join(mkdtempSync(path.join(os.tmpdir(), 'crewdesk-pi-stdin-')), 'input.txt');
+    const argvFile = path.join(path.dirname(captureFile), 'argv.json');
+    const sessionDir = path.join(path.dirname(captureFile), 'sessions');
     const binaryPath = makeMockBinary(`
 const fs = require('node:fs');
 let started = false;
+fs.writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)));
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
   if (started) return;
@@ -307,14 +325,34 @@ process.stdin.on('end', () => process.exit(0));
 
     const manager = new ProcessManager();
     const adapter = new PiAdapter(manager);
-    const { result, events } = await runAdapter(adapter, binaryPath, { prompt: '查看 src/a.ts' });
+    const { result, events } = await runAdapter(adapter, binaryPath, {
+      prompt: '查看 src/a.ts',
+      sessionDir,
+    });
 
     expect(result.exitCode).toBe(0);
+    expect(result.sessionId).toBeTruthy();
     expect(events.some((event) => event.type === 'node.tool_call')).toBe(true);
     expect(events.some((event) => event.type === 'node.tool_result')).toBe(true);
     expect(events.some((event) => event.type === 'node.text_delta')).toBe(true);
     const captured = readFileSync(captureFile, 'utf8');
     expect(JSON.parse(captured)).toMatchObject({ type: 'prompt', message: '查看 src/a.ts' });
+
+    const argv = JSON.parse(readFileSync(argvFile, 'utf8')) as string[];
+    expect(argv).toContain('--session-id');
+    expect(argv).toContain(result.sessionId);
+    expect(argv).toContain('--session-dir');
+    expect(argv).toContain(sessionDir);
+    expect(argv).not.toContain('--no-session');
+
+    // ephemeralSession: true 时回退 --no-session 且不分配 sessionId
+    const ephemeral = await runAdapter(adapter, binaryPath, {
+      prompt: '临时审阅',
+      ephemeralSession: true,
+    });
+    expect(ephemeral.result.sessionId).toBeUndefined();
+    const ephArgv = JSON.parse(readFileSync(argvFile, 'utf8')) as string[];
+    expect(ephArgv).toContain('--no-session');
   });
 
   it('ClaudeAdapter 完整生命周期：thinking/tool_use/tool_result/result', async () => {

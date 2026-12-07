@@ -13,6 +13,7 @@ import type { EngineRegistry } from '../adapters/registry.js';
 import type { CrewRepositories } from '../db/repositories.js';
 import type { TaskEventBus } from '../events/eventBus.js';
 import type { DiffWatcherManager } from '../git/diffWatcher.js';
+import { getCrewDeskPiSessionDir, resolveTurnContext } from './taskContext.js';
 
 /** 任务不存在 -> HTTP 404。 */
 export class TaskNotFoundError extends Error {
@@ -111,16 +112,6 @@ export class SingleAgentRunner {
     if (adapter === undefined) throw new AdapterNotAvailableError(engine.adapterType);
 
     const prevNodes = repos.listNodes(taskId);
-    // 取最近一次 single 节点写回的 sessionId 用于跨轮续接（见类注释）。
-    let inheritedSessionId: string | undefined;
-    for (let index = prevNodes.length - 1; index >= 0; index -= 1) {
-      const node = prevNodes[index];
-      if (node !== undefined && node.role === 'single' && node.sessionId !== null) {
-        inheritedSessionId = node.sessionId;
-        break;
-      }
-    }
-
     const round = prevNodes.length + 1;
     const now = Date.now();
     const node: TaskNode = {
@@ -162,7 +153,7 @@ export class SingleAgentRunner {
     this.activeRuns.set(taskId, { nodeId: node.id, controller });
 
     // 后台执行，HTTP 立即返回 202，不阻塞用户后续操作。
-    void this.runNodeInBackground(updatedTask, node, engine, adapter, req, inheritedSessionId, controller);
+    void this.runNodeInBackground(updatedTask, node, engine, adapter, req, controller);
 
     return { task: updatedTask, node };
   }
@@ -191,7 +182,6 @@ export class SingleAgentRunner {
     engine: EngineProfile,
     adapter: AgentAdapter,
     req: SendMessageRequest,
-    inheritedSessionId: string | undefined,
     controller: AbortController,
   ): Promise<void> {
     const { eventBus, repos, diffWatcher } = this.deps;
@@ -220,15 +210,26 @@ export class SingleAgentRunner {
 
     let result: AgentRunResultLike;
     try {
+      const turnContext = await resolveTurnContext({
+        repos,
+        task,
+        role: 'single',
+        engineId: engine.id,
+        userPrompt: req.content,
+        currentNodeId: node.id,
+      });
+
       result = await adapter.run({
         taskId: task.id,
         nodeId: node.id,
         agentId: engine.id,
         cwd: task.worktreePath ?? task.targetDir,
-        prompt: req.content,
+        prompt: turnContext.prompt,
         binaryPath: engine.binaryPath,
         model: req.model ?? task.defaultModel ?? engine.defaultModel,
-        sessionId: inheritedSessionId,
+        sessionId: turnContext.inheritedSessionId,
+        sessionDir: engine.adapterType === 'pi' ? getCrewDeskPiSessionDir() : undefined,
+        ephemeralSession: false,
         extraArgs: engine.extraArgs,
         signal: controller.signal,
         onEvent,

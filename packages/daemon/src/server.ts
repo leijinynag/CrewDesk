@@ -11,6 +11,11 @@ import { CrewRepositories } from './db/repositories.js';
 import { TaskEventBus } from './events/eventBus.js';
 import { DiffWatcherManager } from './git/diffWatcher.js';
 import { TargetDirectoryError } from './git/worktreeManager.js';
+import { BossPlanner, InvalidPlanStateError } from './orchestrator/bossPlanner.js';
+import { DagScheduler } from './orchestrator/dagScheduler.js';
+import { MultiAgentOrchestrator } from './orchestrator/multiOrchestrator.js';
+import { PlanValidationError } from './orchestrator/planParser.js';
+import { ReviewRunner, ReviewValidationError } from './orchestrator/reviewer.js';
 import {
   AdapterNotAvailableError,
   EngineNotFoundError,
@@ -35,6 +40,10 @@ export interface DaemonAppDeps {
   registry?: EngineRegistry;
   diffWatcher?: DiffWatcherManager;
   singleRunner?: SingleAgentRunner;
+  bossPlanner?: BossPlanner;
+  dagScheduler?: DagScheduler;
+  reviewRunner?: ReviewRunner;
+  multiOrchestrator?: MultiAgentOrchestrator;
   /** 预留：后续切片可注入统一关闭逻辑，当前由 startDaemonServer 的 cleanup 钩子承载。 */
   onShutdown?: () => Promise<void> | void;
   heartbeatIntervalMs?: number;
@@ -56,6 +65,8 @@ export interface DaemonServerHandle {
   registry: EngineRegistry;
   diffWatcher: DiffWatcherManager;
   singleRunner: SingleAgentRunner;
+  bossPlanner: BossPlanner;
+  multiOrchestrator: MultiAgentOrchestrator;
   port: number;
   close: () => Promise<void>;
   registerCleanup: (fn: () => Promise<void> | void) => void;
@@ -84,6 +95,44 @@ export function createDaemonApp(deps: DaemonAppDeps): Hono {
   const diffWatcher = deps.diffWatcher ?? new DiffWatcherManager(eventBus);
   const singleRunner =
     deps.singleRunner ?? new SingleAgentRunner({ repos, eventBus, registry, processManager, diffWatcher });
+  const dagScheduler =
+    deps.dagScheduler ??
+    new DagScheduler({ repos, eventBus, registry, processManager, diffWatcher });
+  const reviewRunner =
+    deps.reviewRunner ?? new ReviewRunner({ repos, eventBus, registry, processManager });
+
+  let bossPlanner: BossPlanner;
+  let multiOrchestrator: MultiAgentOrchestrator;
+
+  if (deps.multiOrchestrator !== undefined) {
+    multiOrchestrator = deps.multiOrchestrator;
+    bossPlanner = deps.bossPlanner ?? multiOrchestrator.bossPlanner;
+  } else if (deps.bossPlanner !== undefined) {
+    // 外部测试显式注入 bossPlanner：尊重其 onPlanApproved 回调，不覆盖外部钩子。
+    bossPlanner = deps.bossPlanner;
+    multiOrchestrator = new MultiAgentOrchestrator({
+      repos,
+      eventBus,
+      registry,
+      processManager,
+      diffWatcher,
+      bossPlanner,
+      dagScheduler,
+      reviewRunner,
+    });
+  } else {
+    // 默认路径：由 MultiAgentOrchestrator 创建并接管 bossPlanner，Plan 批准后自动闭环。
+    multiOrchestrator = new MultiAgentOrchestrator({
+      repos,
+      eventBus,
+      registry,
+      processManager,
+      diffWatcher,
+      dagScheduler,
+      reviewRunner,
+    });
+    bossPlanner = multiOrchestrator.bossPlanner;
+  }
 
   const app = new Hono();
 
@@ -117,6 +166,14 @@ export function createDaemonApp(deps: DaemonAppDeps): Hono {
       );
     }
 
+    if (error instanceof PlanValidationError) {
+      return c.json({ error: 'plan_validation_failed', message: error.message }, 400);
+    }
+
+    if (error instanceof ReviewValidationError) {
+      return c.json({ error: 'review_validation_failed', message: error.message }, 400);
+    }
+
     if (error instanceof TargetDirectoryError || error instanceof EngineNotFoundError || error instanceof AdapterNotAvailableError) {
       return c.json({ error: 'bad_request', message: error.message }, 400);
     }
@@ -127,6 +184,10 @@ export function createDaemonApp(deps: DaemonAppDeps): Hono {
 
     if (error instanceof TaskBusyError) {
       return c.json({ error: 'task_busy', message: error.message }, 409);
+    }
+
+    if (error instanceof InvalidPlanStateError) {
+      return c.json({ error: 'invalid_plan_state', message: error.message }, 409);
     }
 
     if (error instanceof DirectoryPickerError) {
@@ -151,7 +212,7 @@ export function createDaemonApp(deps: DaemonAppDeps): Hono {
 
   registerEngineRoutes(app, { repos, registry });
   registerSystemRoutes(app);
-  registerTaskRoutes(app, { repos, diffWatcher, singleRunner });
+  registerTaskRoutes(app, { repos, diffWatcher, singleRunner, multiOrchestrator });
 
   app.get('/api/tasks/:id/events', (c) => {
     const taskId = c.req.param('id');
@@ -287,6 +348,19 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
   const registry = new EngineRegistry(processManager);
   const diffWatcher = new DiffWatcherManager(eventBus);
   const singleRunner = new SingleAgentRunner({ repos, eventBus, registry, processManager, diffWatcher });
+  const dagScheduler = new DagScheduler({ repos, eventBus, registry, processManager, diffWatcher });
+  const reviewRunner = new ReviewRunner({ repos, eventBus, registry, processManager });
+  // 默认由 MultiAgentOrchestrator 创建并接管 bossPlanner，使 Plan 批准后自动进入执行闭环。
+  const multiOrchestrator = new MultiAgentOrchestrator({
+    repos,
+    eventBus,
+    registry,
+    processManager,
+    diffWatcher,
+    dagScheduler,
+    reviewRunner,
+  });
+  const bossPlanner = multiOrchestrator.bossPlanner;
   const cleanupFns: Array<() => Promise<void> | void> = [];
 
   const app = createDaemonApp({
@@ -297,6 +371,10 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
     registry,
     diffWatcher,
     singleRunner,
+    bossPlanner,
+    dagScheduler,
+    reviewRunner,
+    multiOrchestrator,
     heartbeatIntervalMs: options.heartbeatIntervalMs,
   });
 
@@ -354,6 +432,8 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
 
   // 退出清理顺序：先中止编排层，再回收子进程组，最后关闭文件监听器。
   registerCleanup(() => singleRunner.stopAll());
+  registerCleanup(() => bossPlanner.stopAll());
+  registerCleanup(() => multiOrchestrator.stopAll());
   registerCleanup(() => processManager.killAll());
   registerCleanup(() => diffWatcher.closeAll());
 
@@ -367,6 +447,8 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
     registry,
     diffWatcher,
     singleRunner,
+    bossPlanner,
+    multiOrchestrator,
     port,
     close,
     registerCleanup,

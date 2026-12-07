@@ -11,14 +11,14 @@ interface PixelAvatarProps {
   className?: string;
 }
 
-interface Palette {
+export interface AvatarPalette {
   bg: string;
   hat: string;
   skin: string;
   accent: string;
 }
 
-const PALETTES: Record<AdapterType, Palette> = {
+export const AVATAR_PALETTES: Record<AdapterType, AvatarPalette> = {
   codex: { bg: '#DCFCE7', hat: '#15803D', skin: '#FFD9B3', accent: '#10B981' },
   pi: { bg: '#FEF3C7', hat: '#D97706', skin: '#FFE4C4', accent: '#F97316' },
   claude: { bg: '#FFE4E6', hat: '#BE123C', skin: '#FDE2CC', accent: '#E11D48' },
@@ -31,7 +31,7 @@ const PALETTES: Record<AdapterType, Palette> = {
  * 全部使用内联 SVG，不依赖外部图片或图标字体，保证离线可用。
  */
 export function PixelAvatar({ adapter, status = 'idle', size = 40, className }: PixelAvatarProps): ReactElement {
-  const palette = PALETTES[adapter];
+  const palette = AVATAR_PALETTES[adapter];
   const animClass = status === 'working' ? 'anim-bob' : '';
 
   const eyes = (() => {

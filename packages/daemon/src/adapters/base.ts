@@ -27,7 +27,15 @@ export interface AgentRunOptions {
   model?: string;
   thinking?: string;
   sessionId?: string;
+  /** 可选会话持久化目录（例如 ~/.crewdesk/pi-sessions），避免污染用户全局 CLI 会话目录。 */
+  sessionDir?: string;
+  /** 为 true 时使用一次性无记忆会话（如 Worker 切片 / Reviewer 临时审阅）。 */
+  ephemeralSession?: boolean;
   extraArgs?: string[];
+  /** 供支持原生 Schema 约束的引擎使用（如 agy --json-schema、codex --output-schema）。 */
+  jsonSchemaPath?: string;
+  /** 执行模式：plan 只产出计划，edit 直接修改工作区。 */
+  executionMode?: 'plan' | 'edit';
   signal: AbortSignal;
   onEvent: (event: NormalizedEventDraft) => void;
 }
@@ -73,7 +81,6 @@ export class AbortError extends Error {
 }
 
 const QUOTA_PATTERNS = [
-  '429',
   'rate_limit',
   'rate limit',
   'insufficient_quota',
@@ -86,11 +93,12 @@ const QUOTA_PATTERNS = [
 /**
  * 限流关键字探测（大小写不敏感）。
  *
- * 为什么把 429 与多种云端限流文案都纳入：
- * - 不同 CLI 对限流的描述不一致，且可能把 429 藏在 stderr 或 JSON error 字段里；
- * - 统一在这里收口，后续 handoff 到其他引擎的判定才不会漏报。
+ * 为什么不能用裸 `.includes('429')`：
+ * - UUID（如 `...-4290-...`）、时间戳或编译器输出常包含连写的 `429` 子串，
+ *   会误触发限流暂停；改为词边界 `/\b429\b/` 即可精确匹配 HTTP 429 而不误伤 UUID/端口号。
  */
 export function isQuotaErrorText(text: string): boolean {
+  if (/\b429\b/.test(text)) return true;
   const lower = text.toLowerCase();
   return QUOTA_PATTERNS.some((pattern) => lower.includes(pattern));
 }

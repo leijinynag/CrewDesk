@@ -1,4 +1,5 @@
 import {
+  ApprovePlanRequestSchema,
   CreateTaskRequestSchema,
   DiffSnapshotSchema,
   EngineProfileSchema,
@@ -9,7 +10,9 @@ import {
   TaskNodeSchema,
   TaskSchema,
   UpdateModeRequestSchema,
+  UpdateTaskConfigRequestSchema,
   parseOrThrow,
+  type ApprovePlanRequest,
   type CreateTaskRequest,
   type DiffSnapshot,
   type EngineProfile,
@@ -19,6 +22,7 @@ import {
   type SendMessageRequest,
   type Task,
   type TaskNode,
+  type UpdateTaskConfigRequest,
 } from '@crewdesk/shared';
 import { z } from 'zod';
 
@@ -103,12 +107,12 @@ function extractCode(body: unknown): string {
   return 'unknown_error';
 }
 
-async function requestJson<T>(
+async function requestJson<Output, Def extends z.ZodTypeDef, Input>(
   url: string,
   init: RequestInit,
-  schema: z.ZodType<T>,
+  schema: z.ZodType<Output, Def, Input>,
   context: string,
-): Promise<T> {
+): Promise<Output> {
   const response = await fetch(url, {
     ...init,
     headers: {
@@ -172,6 +176,36 @@ export function updateTaskMode(taskId: string, mode: OrchestrationMode): Promise
     { method: 'PATCH', body: JSON.stringify(parsed) },
     TaskResponseSchema,
     'UpdateModeResponse',
+  );
+}
+
+/** 更新任务级多 Agent 编队配置 / 审批策略（PATCH /api/tasks/:id/config）。 */
+export function updateTaskConfig(taskId: string, req: UpdateTaskConfigRequest): Promise<{ task: Task }> {
+  const parsed = UpdateTaskConfigRequestSchema.parse(req);
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}/config`,
+    { method: 'PATCH', body: JSON.stringify(parsed) },
+    TaskResponseSchema,
+    'UpdateTaskConfigResponse',
+  );
+}
+
+/** 审批 / 打回 Boss 执行方案（POST /api/tasks/:id/plan/approve）。 */
+export function approveTaskPlan(
+  taskId: string,
+  req: ApprovePlanRequest,
+): Promise<{ task: Task; node?: TaskNode }> {
+  const parsed = ApprovePlanRequestSchema.parse(req);
+  // 审批成功可能返回 202 与（改派触发的新）节点；用局部 Schema 校验 node 可选字段。
+  const responseSchema = z.object({
+    task: TaskSchema,
+    node: TaskNodeSchema.optional(),
+  });
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}/plan/approve`,
+    { method: 'POST', body: JSON.stringify(parsed) },
+    responseSchema,
+    'ApprovePlanResponse',
   );
 }
 

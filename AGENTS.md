@@ -27,4 +27,3 @@
 ## 仓库不可变文件
 
 - 禁止修改：`README.md`、`LICENSE`、`.gitignore`、`.editorconfig`、`docs/TECHNICAL_DESIGN.md`、`tasks.md`、`prototypes/ui-prototypes.html`。
-- 严禁执行 `git commit` 或 `git push`。

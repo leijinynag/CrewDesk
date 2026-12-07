@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+
 import {
   AbortError,
   asArray,
@@ -243,15 +246,23 @@ export function parsePiRpcLine(rawLine: string, ctx: AdapterParseContext): PiPar
   }
 }
 
-function buildPiArgs(options: AgentRunOptions): string[] {
+function buildPiArgs(options: AgentRunOptions, resolvedSessionId?: string): string[] {
   const extraArgs = options.extraArgs ?? [];
   const model = normalizeModelFlag(options.model);
+  const sessionArgs =
+    options.ephemeralSession === true
+      ? ['--no-session']
+      : [
+          ...(options.sessionDir !== undefined ? ['--session-dir', options.sessionDir] : []),
+          ...(resolvedSessionId !== undefined ? ['--session-id', resolvedSessionId] : ['--no-session']),
+        ];
+
   return [
     '--mode',
     'rpc',
     ...(model !== undefined ? ['--model', model] : []),
     ...(options.thinking !== undefined ? ['--thinking', options.thinking] : []),
-    ...(options.sessionId !== undefined ? ['--session-id', options.sessionId] : ['--no-session']),
+    ...sessionArgs,
     '--no-extensions',
     '--no-mcp',
     ...extraArgs,
@@ -274,7 +285,12 @@ export class PiAdapter implements AgentAdapter {
 
   async run(options: AgentRunOptions): Promise<AgentRunResult> {
     const binaryPath = options.binaryPath ?? 'pi';
-    const args = buildPiArgs(options);
+    // 非一次性模式必须分配并持久化 sessionId，使后续同引擎多轮对话可按 --session-id 原生续接。
+    const sessionId = options.ephemeralSession === true ? undefined : (options.sessionId ?? randomUUID());
+    if (options.ephemeralSession !== true && options.sessionDir !== undefined) {
+      fs.mkdirSync(options.sessionDir, { recursive: true });
+    }
+    const args = buildPiArgs(options, sessionId);
     const ctx: AdapterParseContext = {
       taskId: options.taskId,
       nodeId: options.nodeId,
@@ -375,14 +391,15 @@ export class PiAdapter implements AgentAdapter {
         errorMessage = stderr.trim().length > 0 ? stderr.trim() : `Pi 进程退出码 ${exitCode}`;
       }
 
-      return { finalText, exitCode, aborted, quotaExceeded, errorMessage };
+      return { finalText, sessionId, exitCode, aborted, quotaExceeded, errorMessage };
     } catch (error) {
       reducer.flush();
       if (error instanceof AbortError) {
-        return { finalText, exitCode: 0, aborted: true, quotaExceeded, errorMessage: '任务已取消' };
+        return { finalText, sessionId, exitCode: 0, aborted: true, quotaExceeded, errorMessage: '任务已取消' };
       }
       return {
         finalText,
+        sessionId,
         exitCode: 1,
         aborted: options.signal.aborted,
         quotaExceeded,

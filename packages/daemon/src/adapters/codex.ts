@@ -227,6 +227,7 @@ function buildCodexArgs(options: AgentRunOptions): string[] {
       '-s',
       'workspace-write',
       ...(model !== undefined ? ['-m', model] : []),
+      ...(options.jsonSchemaPath !== undefined ? ['--output-schema', options.jsonSchemaPath] : []),
       ...extraArgs,
       '-',
     ];

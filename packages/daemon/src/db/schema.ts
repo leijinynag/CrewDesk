@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS engine_profiles (
   extra_args_json TEXT NOT NULL,
   status TEXT NOT NULL,
   version TEXT,
-  avatar_key TEXT NOT NULL
+  avatar_key TEXT NOT NULL,
+  models_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS tasks (
@@ -37,6 +38,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   default_model TEXT,
   status TEXT NOT NULL,
   plan_json TEXT,
+  config_json TEXT,
+  review_json TEXT,
   report_path TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL

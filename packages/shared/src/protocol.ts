@@ -85,6 +85,12 @@ export type BossPlanSubtask = z.infer<typeof BossPlanSubtaskSchema>;
  * - 因此这里用 Zod 强约束字段与枚举；Boss 输出解析失败时由编排器回喂错误重试。
  */
 export const BossPlanSchema = z.object({
+  /** Boss 路由意图：direct_reply 表示无需代码改动/拆分直接回答；orchestrate 表示进入多 Agent 编排。 */
+  intent: z.enum(['direct_reply', 'orchestrate']).default('orchestrate'),
+  /** 当 intent === 'direct_reply' 时填写给用户的直接回复正文。 */
+  directReply: z.string().optional(),
+  /** 极简代码改动且无需独立审阅时可置 true，跳过 Reviewer（forceOrchestrate 时会被强制忽略）。 */
+  skipReview: z.boolean().default(false),
   goalSummary: z.string().min(1),
   complexity: z.enum(['simple', 'medium', 'complex']),
   architectureNotes: z.string(),
@@ -97,6 +103,12 @@ export type BossPlan = z.infer<typeof BossPlanSchema>;
 // 引擎配置
 // ---------------------------------------------------------------------------
 
+export const EngineModelOptionSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+});
+export type EngineModelOption = z.infer<typeof EngineModelOptionSchema>;
+
 export const EngineProfileSchema = z.object({
   id: z.string().min(1),
   adapterType: AdapterTypeSchema,
@@ -107,8 +119,60 @@ export const EngineProfileSchema = z.object({
   status: EngineStatusSchema,
   version: z.string().optional(),
   avatarKey: z.string().min(1),
+  /** 本机探测到的可用模型列表（默认可选，兼容旧数据与测试夹具）。 */
+  models: z.array(EngineModelOptionSchema).optional(),
 });
 export type EngineProfile = z.infer<typeof EngineProfileSchema>;
+
+// ---------------------------------------------------------------------------
+// 多 Agent 编排配置
+// ---------------------------------------------------------------------------
+
+/**
+ * 多 Agent 编排配置。
+ *
+ * 为什么 Reviewer 与 Worker 都要求显式 engineId：
+ * - 多 Agent 模式下 Boss 派活、Worker 执行、Reviewer 验收必须落到确定引擎，
+ *   否则编排器无法路由到具体适配器；
+ * - `maxReviewRounds` 限制在 1..5，防止 Review 修改意见来回打转导致无限循环。
+ */
+export const MultiAgentConfigSchema = z.object({
+  bossEngineId: z.string().min(1),
+  bossModel: z.string().nullable().default(null),
+  workerEngineIds: z.array(z.string().min(1)).min(1),
+  reviewerEngineId: z.string().min(1),
+  reviewerModel: z.string().nullable().default(null),
+  maxReviewRounds: z.number().int().min(1).max(5).default(2),
+});
+export type MultiAgentConfig = z.infer<typeof MultiAgentConfigSchema>;
+
+// ---------------------------------------------------------------------------
+// Reviewer 验收结果
+// ---------------------------------------------------------------------------
+
+/**
+ * Reviewer 验收结果。
+ *
+ * `score` 限定在 0..10，避免上游模型输出越界分数导致前端评分条渲染异常。
+ *
+ * 为什么该 Schema 必须定义在 `TaskSchema` 之前：
+ * - `TaskSchema` 会引用 `ReviewResultSchema.nullable()`，Zod 在模块初始化时解析引用；
+ * - 若声明顺序颠倒，运行时初始化顺序会抛 “Cannot access before initialization”。
+ */
+export const ReviewIssueSchema = z.object({
+  path: z.string().min(1),
+  severity: z.enum(['info', 'warning', 'error']),
+  message: z.string().min(1),
+});
+export type ReviewIssue = z.infer<typeof ReviewIssueSchema>;
+
+export const ReviewResultSchema = z.object({
+  verdict: z.enum(['PASS', 'CHANGES_REQUESTED']),
+  score: z.number().min(0).max(10),
+  summary: z.string(),
+  issues: z.array(ReviewIssueSchema),
+});
+export type ReviewResult = z.infer<typeof ReviewResultSchema>;
 
 // ---------------------------------------------------------------------------
 // 任务与节点
@@ -137,6 +201,10 @@ export const TaskSchema = z.object({
   defaultModel: z.string().nullable(),
   status: TaskStatusSchema,
   plan: BossPlanSchema.nullable(),
+  // 多 Agent 编排配置与 Reviewer 验收结果在单 Agent 模式下保持 null；
+  // `.nullable().default(null)` 同时兼容旧协议输入省略字段的场景。
+  multiAgentConfig: MultiAgentConfigSchema.nullable().default(null),
+  reviewResult: ReviewResultSchema.nullable().default(null),
   reportPath: z.string().nullable(),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
@@ -184,6 +252,15 @@ export const NormalizedEventTypeSchema = z.enum([
   'node.stopped',
   'diff.updated',
   'user.message',
+  // 多 Agent 编排事件：规划就绪/审批、合并与验收等跨节点状态流转。
+  'task.status_changed',
+  'plan.ready',
+  'plan.approved',
+  'plan.rejected',
+  'merge.started',
+  'merge.conflict',
+  'merge.completed',
+  'review.completed',
 ]);
 export type NormalizedEventType = z.infer<typeof NormalizedEventTypeSchema>;
 
@@ -206,30 +283,6 @@ export const NormalizedEventSchema = z.object({
   payload: z.record(z.unknown()).optional(),
 });
 export type NormalizedEvent = z.infer<typeof NormalizedEventSchema>;
-
-// ---------------------------------------------------------------------------
-// Reviewer 验收结果
-// ---------------------------------------------------------------------------
-
-export const ReviewIssueSchema = z.object({
-  path: z.string().min(1),
-  severity: z.enum(['info', 'warning', 'error']),
-  message: z.string().min(1),
-});
-export type ReviewIssue = z.infer<typeof ReviewIssueSchema>;
-
-/**
- * Reviewer 验收结果。
- *
- * `score` 限定在 0..10，避免上游模型输出越界分数导致前端评分条渲染异常。
- */
-export const ReviewResultSchema = z.object({
-  verdict: z.enum(['PASS', 'CHANGES_REQUESTED']),
-  score: z.number().min(0).max(10),
-  summary: z.string(),
-  issues: z.array(ReviewIssueSchema),
-});
-export type ReviewResult = z.infer<typeof ReviewResultSchema>;
 
 // ---------------------------------------------------------------------------
 // 限流 Handoff 快照
@@ -293,6 +346,8 @@ export const SendMessageRequestSchema = z.object({
   content: z.string().min(1),
   engineId: z.string().optional(),
   model: z.string().optional(),
+  /** 团队模式下置 true 时，强制 Boss 走完整 Plan -> Worker -> Reviewer 编排流程。 */
+  forceOrchestrate: z.boolean().default(false),
 });
 export type SendMessageRequest = z.infer<typeof SendMessageRequestSchema>;
 
@@ -300,6 +355,35 @@ export const UpdateModeRequestSchema = z.object({
   orchestrationMode: OrchestrationModeSchema,
 });
 export type UpdateModeRequest = z.infer<typeof UpdateModeRequestSchema>;
+
+/** 更新任务级默认引擎 / 多 Agent 配置 / 审批策略。字段可只传其一，便于前端局部更新。 */
+export const UpdateTaskConfigRequestSchema = z.object({
+  defaultEngineId: z.string().min(1).optional(),
+  defaultModel: z.string().nullable().optional(),
+  multiAgentConfig: MultiAgentConfigSchema.optional(),
+  autoApprovePlan: z.boolean().optional(),
+});
+export type UpdateTaskConfigRequest = z.infer<typeof UpdateTaskConfigRequestSchema>;
+
+/** Boss 规划审批时可覆盖的子任务引擎 / 模型指派。 */
+export const SubtaskAssignmentSchema = z.object({
+  engineId: z.string().min(1),
+  model: z.string().nullable().optional(),
+});
+export type SubtaskAssignment = z.infer<typeof SubtaskAssignmentSchema>;
+
+/**
+ * Boss 规划审批请求。
+ *
+ * `subtaskAssignments` 的 key 对应 `BossPlanSubtask.id`，用于审批时按子任务指定 Worker 引擎。
+ */
+export const ApprovePlanRequestSchema = z.object({
+  action: z.enum(['approve', 'revise']),
+  feedback: z.string().optional(),
+  subtaskAssignments: z.record(z.string().min(1), SubtaskAssignmentSchema).optional(),
+  autoApprovePlan: z.boolean().optional(),
+});
+export type ApprovePlanRequest = z.infer<typeof ApprovePlanRequestSchema>;
 
 /** 调用系统原生文件夹选择器后的响应载荷。 */
 export const PickDirectoryResponseSchema = z.object({

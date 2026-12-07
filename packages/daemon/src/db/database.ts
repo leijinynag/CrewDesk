@@ -30,6 +30,8 @@ export class CrewDatabase {
     // 外键约束必须在每次连接建立时显式开启，node:sqlite 默认开启但这里作为不变量再兜底一次。
     this.raw.exec('PRAGMA foreign_keys = ON;');
     this.raw.exec(SCHEMA_SQL);
+    this.migrateEngineProfilesTable();
+    this.migrateTasksTable();
     this.seedDefaultEngines();
   }
 
@@ -55,6 +57,37 @@ export class CrewDatabase {
 
   close(): void {
     this.raw.close();
+  }
+
+  /**
+   * 存量 SQLite 平滑迁移：为旧版 tasks 表补齐 config_json / review_json。
+   *
+   * 为什么必须做幂等列迁移：
+   * - 早期版本创建的 `~/.crewdesk/state.db` 中 `tasks` 表没有这两个 Phase 2 新增列；
+   * - `CREATE TABLE IF NOT EXISTS` 只对“表不存在”生效，无法改变已存在表的列结构；
+   * - 直接重建表会清空用户现有任务与事件，绝不可接受；
+   * - 因此这里在每次启动时读取 `PRAGMA table_info(tasks)` 的实际列名，缺哪列补哪列，
+   *   既保护存量数据不丢，也保证重复初始化不会重复执行 DDL。
+   */
+  private migrateEngineProfilesTable(): void {
+    const rows = this.raw.prepare('PRAGMA table_info(engine_profiles)').all();
+    const columns = new Set(rows.map((row) => String((row as { name: unknown }).name)));
+
+    if (!columns.has('models_json')) {
+      this.raw.exec('ALTER TABLE engine_profiles ADD COLUMN models_json TEXT;');
+    }
+  }
+
+  private migrateTasksTable(): void {
+    const rows = this.raw.prepare('PRAGMA table_info(tasks)').all();
+    const columns = new Set(rows.map((row) => String((row as { name: unknown }).name)));
+
+    if (!columns.has('config_json')) {
+      this.raw.exec('ALTER TABLE tasks ADD COLUMN config_json TEXT;');
+    }
+    if (!columns.has('review_json')) {
+      this.raw.exec('ALTER TABLE tasks ADD COLUMN review_json TEXT;');
+    }
   }
 
   private seedDefaultEngines(): void {

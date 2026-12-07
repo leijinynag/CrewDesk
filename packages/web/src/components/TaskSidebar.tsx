@@ -1,30 +1,11 @@
 import { useState, type ReactElement } from 'react';
 
-import type { EngineStatus, Task, TaskStatus } from '@crewdesk/shared';
+import type { Task } from '@crewdesk/shared';
 
 import { useCrewStore } from '../stores/useCrewStore';
+import { chipClassForTone, ENGINE_STATUS_META, TASK_STATUS_META } from '../utils/statusMeta';
 import { PixelAvatar } from './PixelAvatar';
-
-const TASK_STATUS_TEXT: Record<TaskStatus, string> = {
-  idle: '空闲',
-  planning: '规划中',
-  awaiting_approval: '待确认',
-  running: '执行中',
-  merging: '合并中',
-  reviewing: '审查中',
-  paused_quota: '额度告急',
-  awaiting_human: '等待人工',
-  completed: '已完成',
-  failed: '失败',
-  stopped: '已停止',
-};
-
-const ENGINE_STATUS_META: Record<EngineStatus, { label: string; dotClass: string }> = {
-  available: { label: '在线', dotClass: 'bg-[var(--px-green)]' },
-  unavailable: { label: '未安装', dotClass: 'bg-[var(--px-muted)]' },
-  rate_limited: { label: '限流', dotClass: 'bg-[var(--px-amber)]' },
-  unknown: { label: '未知', dotClass: 'bg-[var(--px-muted)]' },
-};
+import { PixelIcon } from './ui/PixelIcon';
 
 function displayLocation(task: Task): string {
   if (task.branchName !== null && task.branchName.length > 0) return task.branchName;
@@ -37,151 +18,216 @@ export function TaskSidebar(): ReactElement {
   const engines = useCrewStore((state) => state.engines);
   const activeTaskId = useCrewStore((state) => state.activeTaskId);
   const probing = useCrewStore((state) => state.probing);
+  const sidebarCollapsed = useCrewStore((state) => state.sidebarCollapsed);
   const selectTask = useCrewStore((state) => state.selectTask);
   const deleteTask = useCrewStore((state) => state.deleteTask);
   const probeEngines = useCrewStore((state) => state.probeEngines);
   const openNewTaskModal = useCrewStore((state) => state.openNewTaskModal);
+  const toggleSidebarCollapsed = useCrewStore((state) => state.toggleSidebarCollapsed);
 
-  const [confirmingTaskId, setConfirmingTaskId] = useState<string | null>(null);
+  const [menuTaskId, setMenuTaskId] = useState<string | null>(null);
+
+  // 折叠态：56px 紧凑图标栏
+  if (sidebarCollapsed) {
+    return (
+      <aside className="hidden h-full w-14 shrink-0 flex-col items-center gap-2 border-r-2 border-[var(--px-border)] bg-[var(--px-surface-2)] py-2.5 lg:flex">
+        <button
+          type="button"
+          onClick={toggleSidebarCollapsed}
+          title="展开侧栏"
+          className="flex h-8 w-8 items-center justify-center rounded border-2 border-[var(--px-border)] bg-[var(--px-maroon)] text-xs font-extrabold text-[var(--px-gold)]"
+        >
+          CD
+        </button>
+
+        <button
+          type="button"
+          onClick={openNewTaskModal}
+          title="新建任务"
+          className="px-btn px-btn--gold px-btn--icon"
+        >
+          <PixelIcon name="plus" size={13} />
+        </button>
+
+        <div className="px-scroll flex min-h-0 w-full flex-1 flex-col items-center gap-1.5 overflow-y-auto py-1">
+          {tasks.map((task) => {
+            const engine = engines.find((e) => e.id === task.defaultEngineId);
+            const active = task.id === activeTaskId;
+            return (
+              <button
+                key={task.id}
+                type="button"
+                onClick={() => void selectTask(task.id)}
+                title={`${task.title} · ${TASK_STATUS_META[task.status].label}`}
+                className={`rounded-md border-2 p-1 transition ${
+                  active
+                    ? 'border-[var(--px-maroon)] bg-[var(--px-surface)] shadow-[2px_2px_0px_var(--px-maroon)]'
+                    : 'border-transparent hover:border-[var(--px-border)]/40 hover:bg-[var(--px-surface)]'
+                }`}
+              >
+                <PixelAvatar adapter={engine?.adapterType ?? 'custom'} status="idle" size={24} />
+              </button>
+            );
+          })}
+        </div>
+
+        <button
+          type="button"
+          onClick={toggleSidebarCollapsed}
+          title="展开侧栏"
+          className="px-btn px-btn--ghost px-btn--icon"
+        >
+          <PixelIcon name="chevronRight" size={13} />
+        </button>
+      </aside>
+    );
+  }
 
   return (
-    <aside className="flex w-full shrink-0 flex-col gap-2.5 border-b-2 border-[var(--px-border)] bg-[var(--px-surface-2)] p-3 lg:h-full lg:w-64 lg:border-b-0 lg:border-r-2">
-      <div className="flex items-center justify-between border-b-2 border-[var(--px-border)]/20 pb-2">
+    <aside className="flex w-full shrink-0 flex-col gap-2.5 border-b-2 border-[var(--px-border)] bg-[var(--px-surface-2)] p-3 lg:h-full lg:w-60 lg:border-b-0 lg:border-r-2">
+      {/* 头部：Logo + 新建 + 折叠 */}
+      <div className="flex items-center justify-between border-b-2 border-[var(--px-line)] pb-2">
         <div className="flex items-center gap-2">
-          <div className="flex h-8 w-8 items-center justify-center rounded border-2 border-[var(--px-border)] bg-[var(--px-maroon)] font-extrabold text-[var(--px-gold)]">
+          <div className="flex h-7 w-7 items-center justify-center rounded border-2 border-[var(--px-border)] bg-[var(--px-maroon)] text-xs font-extrabold text-[var(--px-gold)]">
             CD
           </div>
-          <span className="text-xs font-extrabold uppercase tracking-wide text-[var(--px-maroon)]">
-            CrewDesk 任务池
-          </span>
+          <span className="text-xs font-extrabold tracking-wide text-[var(--px-maroon)]">任务</span>
         </div>
-        <button
-          onClick={openNewTaskModal}
-          className="px-btn bg-[var(--px-gold)] px-2 py-1 text-xs font-bold text-[var(--px-ink)]"
-        >
-          + 新建任务
-        </button>
+
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={openNewTaskModal}
+            className="px-btn px-btn--gold px-2 py-1"
+            title="新建任务"
+          >
+            <PixelIcon name="plus" size={11} />
+            <span>新建</span>
+          </button>
+          <button
+            type="button"
+            onClick={toggleSidebarCollapsed}
+            title="收起侧栏"
+            className="px-btn px-btn--ghost px-btn--icon hidden lg:inline-flex"
+          >
+            <PixelIcon name="chevronLeft" size={12} />
+          </button>
+        </div>
       </div>
 
-      <div className="flex gap-2 overflow-x-auto pb-1 lg:flex-col lg:overflow-visible">
+      {/* 任务列表 */}
+      <div className="px-scroll flex min-h-0 flex-1 gap-2 overflow-x-auto pb-1 lg:flex-col lg:overflow-y-auto lg:overflow-x-hidden">
         {tasks.map((task) => {
           const engine = engines.find((item) => item.id === task.defaultEngineId);
           const active = task.id === activeTaskId;
-          const confirming = task.id === confirmingTaskId;
+          const menuOpen = task.id === menuTaskId;
+          const statusMeta = TASK_STATUS_META[task.status];
 
           return (
             <div
               key={task.id}
-              className={`min-w-[220px] rounded-md border-2 p-2.5 transition lg:min-w-0 ${
+              className={`group relative min-w-[200px] rounded-[6px] border-2 p-2.5 transition lg:min-w-0 ${
                 active
-                  ? 'border-[var(--px-border)] bg-[var(--px-surface)] shadow-[3px_3px_0px_var(--px-border)]'
-                  : 'border-[var(--px-border)]/35 bg-[var(--px-bg)]/70 hover:bg-[var(--px-surface)]'
+                  ? 'border-[var(--px-border)] bg-[var(--px-surface)] shadow-[var(--px-shadow-sm)]'
+                  : 'border-[var(--px-line)] bg-[var(--px-bg)]/75 hover:border-[var(--px-border)]/60 hover:bg-[var(--px-surface)]'
               }`}
             >
               <button
-                className="block w-full text-left"
+                type="button"
+                className="block w-full pr-6 text-left"
                 onClick={() => {
-                  setConfirmingTaskId(null);
+                  setMenuTaskId(null);
                   void selectTask(task.id);
                 }}
               >
-                <div className="flex items-center justify-between gap-1">
-                  <span className="truncate text-xs font-bold">{task.title}</span>
-                  {task.status === 'paused_quota' ? (
-                    <span className="anim-pulse h-2.5 w-2.5 shrink-0 rounded-full bg-[var(--px-red)]" />
-                  ) : null}
-                </div>
-                <div className="mt-0.5 truncate font-mono text-xs text-[var(--px-muted)]">
+                <div className="truncate text-xs font-bold text-[var(--px-ink)]">{task.title}</div>
+                <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--px-muted)]">
                   {displayLocation(task)}
                 </div>
                 <div className="mt-2 flex items-center justify-between gap-2">
-                  <span
-                    className={`text-xs font-semibold ${
-                      task.status === 'paused_quota'
-                        ? 'text-[var(--px-red)]'
-                        : task.status === 'failed'
-                          ? 'text-[var(--px-red)]'
-                          : task.status === 'idle'
-                            ? 'text-[var(--px-muted)]'
-                            : 'text-[var(--px-maroon)]'
-                    }`}
-                  >
-                    {TASK_STATUS_TEXT[task.status]}
-                  </span>
-                  <PixelAvatar adapter={engine?.adapterType ?? 'custom'} status="idle" size={20} />
+                  <span className={chipClassForTone(statusMeta.tone)}>{statusMeta.label}</span>
+                  <PixelAvatar adapter={engine?.adapterType ?? 'custom'} status="idle" size={18} />
                 </div>
               </button>
 
-              <div className="mt-2 flex items-center justify-end gap-1.5">
-                {confirming ? (
-                  <>
-                    <button
-                      onClick={() => setConfirmingTaskId(null)}
-                      className="px-btn bg-[var(--px-surface-2)] px-2 py-0.5 text-xs font-bold"
-                    >
-                      取消
-                    </button>
-                    <button
-                      onClick={() => {
-                        void deleteTask(task.id);
-                        setConfirmingTaskId(null);
-                      }}
-                      className="px-btn bg-[var(--px-red)] px-2 py-0.5 text-xs font-bold text-white"
-                    >
-                      确认删除
-                    </button>
-                  </>
-                ) : (
+              {/* 悬停更多操作按钮，替代常驻删除按钮 */}
+              <button
+                type="button"
+                aria-label="更多操作"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  setMenuTaskId(menuOpen ? null : task.id);
+                }}
+                className={`px-btn px-btn--ghost px-btn--icon absolute right-1.5 top-1.5 h-6 w-6 transition-opacity ${
+                  menuOpen ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus:opacity-100'
+                }`}
+              >
+                <PixelIcon name="more" size={12} />
+              </button>
+
+              {menuOpen ? (
+                <div className="mt-2 flex items-center justify-end gap-1.5 border-t border-[var(--px-line)] pt-2">
                   <button
-                    onClick={() => setConfirmingTaskId(task.id)}
-                    className="px-btn bg-[var(--px-surface-2)] px-2 py-0.5 text-xs font-bold text-[var(--px-red)]"
+                    type="button"
+                    onClick={() => setMenuTaskId(null)}
+                    className="px-btn px-2 py-0.5 text-[11px]"
                   >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void deleteTask(task.id);
+                      setMenuTaskId(null);
+                    }}
+                    className="px-btn px-btn--danger px-2 py-0.5 text-[11px]"
+                  >
+                    <PixelIcon name="trash" size={10} />
                     删除
                   </button>
-                )}
-              </div>
+                </div>
+              ) : null}
             </div>
           );
         })}
 
         {tasks.length === 0 ? (
-          <div className="rounded-md border-2 border-dashed border-[var(--px-border)]/40 p-3 text-center text-xs text-[var(--px-muted)]">
-            暂无并行任务，点击右上角「+ 新建任务」开始。
+          <div className="rounded-[6px] border-2 border-dashed border-[var(--px-line)] p-4 text-center text-xs text-[var(--px-muted)]">
+            还没有任务
           </div>
         ) : null}
       </div>
 
-      <div className="mt-auto hidden px-card bg-[var(--px-surface)] p-2.5 text-xs lg:block">
-        <div className="flex items-center justify-between gap-2">
-          <span className="font-bold text-[var(--px-maroon)]">🖥 本机 CLI 引擎状态</span>
+      {/* 底部引擎紧凑条：一排头像 + 状态点，悬停显示版本号 */}
+      <div className="mt-auto hidden rounded-[6px] border-2 border-[var(--px-border)] bg-[var(--px-surface)] p-2 shadow-[var(--px-shadow-sm)] lg:block">
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] font-extrabold text-[var(--px-maroon)]">引擎</span>
           <button
+            type="button"
             onClick={() => void probeEngines()}
             disabled={probing}
-            className="px-btn bg-[var(--px-surface-2)] px-2 py-0.5 text-xs font-bold disabled:opacity-55"
+            title="重新探测"
+            className="px-btn px-btn--ghost px-btn--icon h-6 w-6"
           >
-            {probing ? '探测中…' : '🔄 重新探测'}
+            <PixelIcon name="refresh" size={11} className={probing ? 'anim-pulse' : ''} />
           </button>
         </div>
 
-        <div className="mt-2 space-y-1.5">
+        <div className="mt-1.5 flex flex-wrap items-center gap-2">
           {engines.length === 0 ? (
-            <div className="text-[var(--px-muted)]">尚未探测到本机 CLI 引擎。</div>
+            <span className="text-[11px] text-[var(--px-muted)]">无可用引擎</span>
           ) : (
             engines.map((engine) => {
               const meta = ENGINE_STATUS_META[engine.status];
               return (
-                <div key={engine.id} className="flex items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <span className={`h-2 w-2 shrink-0 rounded-full ${meta.dotClass}`} />
-                    <PixelAvatar adapter={engine.adapterType} status="idle" size={16} />
-                    <span className="truncate font-semibold">{engine.displayName}</span>
-                  </div>
-                  <div className="shrink-0 text-right">
-                    <div className="text-xs leading-tight text-[var(--px-muted)]">{meta.label}</div>
-                    <div className="max-w-[110px] truncate font-mono text-xs text-[var(--px-muted)]">
-                      {engine.version ?? '未知版本'}
-                    </div>
-                  </div>
+                <div
+                  key={engine.id}
+                  title={`${engine.displayName} · ${meta.label}${engine.version ? ` (${engine.version})` : ''}`}
+                  className="relative flex items-center gap-1 rounded border border-[var(--px-line)] bg-[var(--px-bg)] px-1.5 py-1"
+                >
+                  <PixelAvatar adapter={engine.adapterType} status="idle" size={18} />
+                  <span className="text-[11px] font-bold">{engine.id}</span>
+                  <span className={`h-2 w-2 rounded-full ${meta.dotClass}`} />
                 </div>
               );
             })

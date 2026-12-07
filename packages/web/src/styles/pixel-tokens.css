@@ -3,8 +3,8 @@
 @tailwind utilities;
 
 /* ============================================================
- * 方案 A（复古暖米色像素办公室）设计变量
- * 严格承袭 prototypes/ui-prototypes.html 中的 Theme A。
+ * 方案 A（复古暖米色像素办公室）设计系统
+ * 统一配色、边框、阴影、按钮、徽章、滚动条与像素办公室动画。
  * ============================================================ */
 :root {
   --px-bg: #F4EFE6;
@@ -13,62 +13,352 @@
   --px-ink: #2C211B;
   --px-muted: #78695E;
   --px-border: #3B2D26;
+  --px-line: rgba(59, 45, 38, 0.18);
   --px-maroon: #7A1E2C;
+  --px-maroon-dark: #5C1520;
   --px-gold: #F4C95D;
   --px-green: #2F7D4E;
   --px-amber: #D97706;
   --px-red: #C83737;
+  --px-blue: #3B6FB6;
+  --px-radius: 6px;
+  --px-shadow-sm: 2px 2px 0px var(--px-border);
+  --px-shadow-md: 3px 3px 0px var(--px-border);
+  --px-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 .theme-pixel {
   background: var(--px-bg);
   color: var(--px-ink);
-  min-height: 100vh;
+  height: 100vh;
+  overflow: hidden;
 }
 
-/* 复古硬阴影卡片：2px 边框 + 3px 3px 0px 阴影。 */
-.px-card {
-  background: var(--px-surface);
-  border: 2px solid var(--px-border);
-  box-shadow: 3px 3px 0px var(--px-border);
-  border-radius: 6px;
+@layer components {
+  /* 统一复古硬阴影面板 */
+  .px-card,
+  .px-panel {
+    background: var(--px-surface);
+    border: 2px solid var(--px-border);
+    box-shadow: var(--px-shadow-md);
+    border-radius: var(--px-radius);
+  }
+
+  .px-panel__header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    height: 34px;
+    padding: 0 0.75rem;
+    border-bottom: 2px solid var(--px-line);
+    background: var(--px-surface-2);
+    flex-shrink: 0;
+  }
+
+  /* 统一像素按钮家族 */
+  .px-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.35rem;
+    border: 2px solid var(--px-border);
+    box-shadow: var(--px-shadow-sm);
+    border-radius: 5px;
+    font-size: 0.75rem;
+    line-height: 1;
+    font-weight: 700;
+    padding: 0.4rem 0.65rem;
+    background: var(--px-surface);
+    color: var(--px-ink);
+    transition: transform 0.08s, box-shadow 0.08s, background-color 0.12s;
+    cursor: pointer;
+    user-select: none;
+  }
+  .px-btn:hover {
+    transform: translate(-1px, -1px);
+    box-shadow: var(--px-shadow-md);
+  }
+  .px-btn:active {
+    transform: translate(1px, 1px);
+    box-shadow: 1px 1px 0px var(--px-border);
+  }
+  .px-btn:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+    transform: none;
+    box-shadow: var(--px-shadow-sm);
+  }
+  .px-btn--primary {
+    background: var(--px-maroon);
+    color: var(--px-surface);
+  }
+  .px-btn--gold {
+    background: var(--px-gold);
+    color: var(--px-ink);
+  }
+  .px-btn--ghost {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+    color: var(--px-ink);
+  }
+  .px-btn--ghost:hover {
+    background: rgba(59, 45, 38, 0.08);
+    transform: none;
+    box-shadow: none;
+  }
+  .px-btn--ghost:active {
+    background: rgba(59, 45, 38, 0.14);
+    transform: none;
+    box-shadow: none;
+  }
+  .px-btn--danger {
+    background: var(--px-red);
+    color: #fff;
+  }
+  .px-btn--icon {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+  }
+
+  /* 统一状态徽章 */
+  .px-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    border-radius: 4px;
+    border: 1.5px solid var(--px-border);
+    padding: 0.125rem 0.4rem;
+    font-size: 0.6875rem;
+    line-height: 1.2;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  .px-chip--neutral {
+    background: var(--px-surface-2);
+    color: var(--px-muted);
+    border-color: var(--px-line);
+  }
+  .px-chip--info {
+    background: #FFF6DC;
+    color: var(--px-ink);
+    border-color: var(--px-amber);
+  }
+  .px-chip--success {
+    background: #E4F5EA;
+    color: #1B5E38;
+    border-color: var(--px-green);
+  }
+  .px-chip--warn {
+    background: #FEF0D5;
+    color: #9A4E04;
+    border-color: var(--px-amber);
+  }
+  .px-chip--danger {
+    background: #FDE7E7;
+    color: #9B2222;
+    border-color: var(--px-red);
+  }
+
+  /* 统一输入框 / 下拉框 */
+  .px-input {
+    border: 2px solid var(--px-border);
+    border-radius: 5px;
+    background: #fff;
+    color: var(--px-ink);
+    font-size: 0.75rem;
+    padding: 0.45rem 0.6rem;
+    outline: none;
+    transition: box-shadow 0.12s;
+  }
+  .px-input:focus {
+    box-shadow: 0 0 0 2px var(--px-gold);
+  }
+  .px-input:disabled {
+    background: var(--px-surface-2);
+    opacity: 0.75;
+    cursor: not-allowed;
+  }
 }
 
-/* 像素按钮：hover 上移，active 按压感。 */
-.px-btn {
-  border: 2px solid var(--px-border);
-  box-shadow: 2px 2px 0px var(--px-border);
-  border-radius: 5px;
-  transition: transform 0.08s, box-shadow 0.08s;
-  cursor: pointer;
+/* 像素风滚动条：窗口内容区与 Diff 抽屉共用 */
+.px-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(59, 45, 38, 0.45) var(--px-surface-2);
 }
-.px-btn:hover { transform: translate(-1px, -1px); box-shadow: 3px 3px 0px var(--px-border); }
-.px-btn:active { transform: translate(1px, 1px); box-shadow: 1px 1px 0px var(--px-border); }
-.px-btn:disabled { cursor: not-allowed; opacity: 0.55; transform: none; box-shadow: 2px 2px 0px var(--px-border); }
+.px-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.px-scroll::-webkit-scrollbar-track {
+  background: var(--px-surface-2);
+}
+.px-scroll::-webkit-scrollbar-thumb {
+  background: rgba(59, 45, 38, 0.45);
+  border: 2px solid var(--px-surface-2);
+  border-radius: 3px;
+}
+.px-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--px-border);
+}
 
-/* Diff 行高亮（浅色底 + 高对比前景）。 */
+/* Diff 行高亮（浅色底 + 高对比前景） */
 .diff-add { background: #E6F8EC; color: #14532D; }
 .diff-del { background: #FDECEC; color: #7F1D1D; }
 .diff-hunk { background: #EEF2FF; color: #3730A3; }
 .diff-meta { color: var(--px-muted); }
 
-/* 像素小人 / 状态灯动画。 */
-@keyframes floatBob {
-  0%, 100% { transform: translateY(0px); }
-  50% { transform: translateY(-3px); }
+/* 方案 A 像素办公室网格地板 */
+.office-floor-grid {
+  background-color: #E7DCC8;
+  background-image:
+    linear-gradient(to right, rgba(59, 45, 38, 0.07) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(59, 45, 38, 0.07) 1px, transparent 1px);
+  background-size: 20px 20px;
 }
-@keyframes pulseDot {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.45; transform: scale(0.85); }
-}
-.anim-bob { animation: floatBob 2.2s ease-in-out infinite; }
-.anim-pulse { animation: pulseDot 1.4s ease-in-out infinite; }
 
-/* 代码块内的 <code> 继承深色代码盒样式，避免无语言标注的围栏代码块误用行内代码胶囊。 */
+/* 代码块内的 <code> 继承深色代码盒样式 */
 .markdown-prose pre code {
   background: transparent;
   border: 0;
   padding: 0;
   color: inherit;
   font-weight: 400;
+}
+
+/* ============================================================
+ * 像素办公室动画集合（仅操作 transform / opacity，steps() 逐帧感）
+ * ============================================================ */
+@keyframes floatBob {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-2.5px); }
+}
+@keyframes pulseDot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.85); }
+}
+@keyframes breathIdle {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-1.5px); }
+}
+@keyframes typeLeft {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(2.5px); }
+}
+@keyframes typeRight {
+  0%, 100% { transform: translateY(2.5px); }
+  50% { transform: translateY(0px); }
+}
+@keyframes whiteboardWrite {
+  0%, 100% { transform: translate(0px, 0px) rotate(0deg); }
+  33% { transform: translate(2px, -2px) rotate(-8deg); }
+  66% { transform: translate(-1px, 1px) rotate(6deg); }
+}
+@keyframes waveDispatch {
+  0%, 100% { transform: rotate(0deg); }
+  50% { transform: rotate(-22deg); }
+}
+@keyframes scanGlass {
+  0%, 100% { transform: translateX(-5px) translateY(0px); }
+  50% { transform: translateX(5px) translateY(-1.5px); }
+}
+@keyframes celebrateHop {
+  0%, 100% { transform: translateY(0px); }
+  40% { transform: translateY(-6px); }
+  70% { transform: translateY(0px); }
+}
+@keyframes thinkDot {
+  0%, 80%, 100% { opacity: 0.25; transform: translateY(0px); }
+  40% { opacity: 1; transform: translateY(-2px); }
+}
+@keyframes steamRise {
+  0% { transform: translateY(2px); opacity: 0; }
+  40% { opacity: 0.7; }
+  100% { transform: translateY(-5px); opacity: 0; }
+}
+@keyframes plantSway {
+  0%, 100% { transform: rotate(-2deg); }
+  50% { transform: rotate(2deg); }
+}
+@keyframes screenScroll {
+  0% { transform: translateY(0px); }
+  100% { transform: translateY(-6px); }
+}
+@keyframes smokePuff {
+  0% { transform: translateY(0px) scale(0.7); opacity: 0.75; }
+  100% { transform: translateY(-10px) scale(1.3); opacity: 0; }
+}
+@keyframes goldPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(244, 201, 93, 0.7); }
+  50% { box-shadow: 0 0 0 6px rgba(244, 201, 93, 0); }
+}
+@keyframes flyPaper {
+  0% { transform: translate(var(--fx), var(--fy)) scale(0.8) rotate(0deg); opacity: 0; }
+  12% { opacity: 1; }
+  88% { opacity: 1; }
+  100% { transform: translate(var(--tx), var(--ty)) scale(1) rotate(360deg); opacity: 0; }
+}
+@keyframes stampDown {
+  0% { transform: scale(2.1) rotate(-14deg); opacity: 0; }
+  55% { transform: scale(0.92) rotate(-6deg); opacity: 1; }
+  100% { transform: scale(1) rotate(-8deg); opacity: 1; }
+}
+@keyframes confettiFall {
+  0% { transform: translateY(-10px) rotate(0deg); opacity: 1; }
+  100% { transform: translateY(70px) rotate(320deg); opacity: 0; }
+}
+@keyframes bubblePop {
+  0% { transform: translate(-50%, 4px) scale(0.92); opacity: 0; }
+  100% { transform: translate(-50%, 0px) scale(1); opacity: 1; }
+}
+@keyframes chatSlideIn {
+  0% { opacity: 0; transform: translateX(12px); }
+  100% { opacity: 1; transform: translateX(0px); }
+}
+
+.anim-bob { animation: floatBob 2.2s ease-in-out infinite; }
+.anim-pulse { animation: pulseDot 1.4s ease-in-out infinite; }
+.anim-gold-pulse { animation: goldPulse 1.6s ease-in-out infinite; }
+.anim-chat-in { animation: chatSlideIn 0.16s ease-out; }
+
+/* 角色活动类 */
+.act-idle .sprite-body,
+.act-waiting .sprite-body,
+.act-supervising .sprite-body { animation: breathIdle 2.6s steps(2) infinite; }
+
+.act-typing .arm-l,
+.act-running_cmd .arm-l { animation: typeLeft 0.22s steps(2) infinite; }
+.act-typing .arm-r,
+.act-running_cmd .arm-r { animation: typeRight 0.22s steps(2) infinite; }
+.act-running_cmd .arm-l { animation-duration: 0.15s; }
+.act-running_cmd .arm-r { animation-duration: 0.15s; }
+
+.act-planning .arm-r { animation: whiteboardWrite 0.65s steps(3) infinite; transform-origin: 34px 29px; }
+.act-dispatching .arm-r { animation: waveDispatch 0.45s steps(2) infinite; transform-origin: 34px 29px; }
+.act-reviewing .prop-glass { animation: scanGlass 1.2s steps(4) infinite; }
+.act-celebrating .sprite-body { animation: celebrateHop 0.75s steps(3) infinite; }
+.act-stamp_pass .prop-stamp,
+.act-stamp_reject .prop-stamp { animation: stampDown 0.45s steps(4) forwards; transform-origin: center; }
+
+.desk-screen-scroll { animation: screenScroll 1.1s steps(3) infinite; }
+.desk-smoke { animation: smokePuff 1.5s steps(4) infinite; }
+.decor-steam { animation: steamRise 2.2s steps(4) infinite; }
+.decor-plant { animation: plantSway 3.6s ease-in-out infinite; transform-origin: bottom center; }
+.pet-bubble { animation: bubblePop 0.18s ease-out; }
+.think-dot-1 { animation: thinkDot 1.2s infinite 0s; }
+.think-dot-2 { animation: thinkDot 1.2s infinite 0.2s; }
+.think-dot-3 { animation: thinkDot 1.2s infinite 0.4s; }
+
+@media (prefers-reduced-motion: reduce) {
+  .office-scene *,
+  .pet-bubble,
+  .anim-bob,
+  .anim-pulse,
+  .anim-gold-pulse,
+  .anim-chat-in {
+    animation: none !important;
+    transition: none !important;
+  }
 }

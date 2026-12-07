@@ -1,3 +1,5 @@
+import { DatabaseSync } from 'node:sqlite';
+
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -7,7 +9,7 @@ import {
   type TaskNode,
 } from '@crewdesk/shared';
 
-import { openDatabase, type CrewDatabase } from '../database.js';
+import { CrewDatabase, openDatabase } from '../database.js';
 import { CrewRepositories } from '../repositories.js';
 
 function makeTask(overrides: Partial<Task> = {}): Task {
@@ -25,6 +27,8 @@ function makeTask(overrides: Partial<Task> = {}): Task {
     defaultModel: null,
     status: 'idle',
     plan: null,
+    multiAgentConfig: null,
+    reviewResult: null,
     reportPath: null,
     createdAt: now,
     updatedAt: now,
@@ -207,6 +211,70 @@ describe('CrewDatabase 与 CrewRepositories', () => {
       db.raw.prepare('UPDATE tasks SET plan_json = ? WHERE id = ?').run('{"bad":true}', 'corrupt-task');
 
       expect(() => repos.getTask('corrupt-task')).toThrowError(ProtocolValidationError);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('旧版 tasks 表缺少 config_json/review_json 时 initialize 幂等补齐并可读写两个新字段', () => {
+    const raw = new DatabaseSync(':memory:');
+    // 模拟旧版表结构：没有 config_json / review_json 两列。
+    raw.exec(`
+      CREATE TABLE tasks (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        target_dir TEXT NOT NULL,
+        is_git_repo INTEGER NOT NULL,
+        worktree_path TEXT,
+        branch_name TEXT,
+        orchestration_mode TEXT NOT NULL,
+        auto_approve_plan INTEGER NOT NULL,
+        default_engine_id TEXT NOT NULL,
+        default_model TEXT,
+        status TEXT NOT NULL,
+        plan_json TEXT,
+        report_path TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+
+    const db = new CrewDatabase(raw, ':memory:');
+    const repos = new CrewRepositories(db);
+    try {
+      db.initialize();
+
+      const columns = raw
+        .prepare('PRAGMA table_info(tasks)')
+        .all()
+        .map((row) => String((row as { name: unknown }).name));
+      expect(columns).toEqual(expect.arrayContaining(['config_json', 'review_json']));
+
+      const multiAgentConfig = {
+        bossEngineId: 'agy',
+        bossModel: null,
+        workerEngineIds: ['codex', 'claude'],
+        reviewerEngineId: 'pi',
+        reviewerModel: null,
+        maxReviewRounds: 2,
+      };
+      const reviewResult = {
+        verdict: 'PASS' as const,
+        score: 9,
+        summary: '验收通过',
+        issues: [],
+      };
+
+      const task = makeTask({ multiAgentConfig, reviewResult });
+      expect(repos.createTask(task)).toEqual(task);
+
+      const loaded = repos.getTask(task.id);
+      expect(loaded?.multiAgentConfig).toEqual(multiAgentConfig);
+      expect(loaded?.reviewResult).toEqual(reviewResult);
+
+      // 再初始化一次仍保持幂等，不重复执行 DDL、不丢数据。
+      db.initialize();
+      expect(repos.getTask(task.id)?.multiAgentConfig).toEqual(multiAgentConfig);
     } finally {
       db.close();
     }

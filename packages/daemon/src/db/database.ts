@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -32,6 +33,7 @@ export class CrewDatabase {
     this.raw.exec(SCHEMA_SQL);
     this.migrateEngineProfilesTable();
     this.migrateTasksTable();
+    this.backfillProjectsFromTasks();
     this.seedDefaultEngines();
   }
 
@@ -82,12 +84,76 @@ export class CrewDatabase {
     const rows = this.raw.prepare('PRAGMA table_info(tasks)').all();
     const columns = new Set(rows.map((row) => String((row as { name: unknown }).name)));
 
+    if (!columns.has('project_id')) {
+      this.raw.exec('ALTER TABLE tasks ADD COLUMN project_id TEXT;');
+    }
+    // 索引必须在列迁移完成之后创建，否则升级旧库时 CREATE INDEX 会因缺少 project_id 报错。
+    this.raw.exec('CREATE INDEX IF NOT EXISTS idx_tasks_project_id ON tasks(project_id);');
     if (!columns.has('config_json')) {
       this.raw.exec('ALTER TABLE tasks ADD COLUMN config_json TEXT;');
+    }
+    if (!columns.has('fallback_chain_json')) {
+      this.raw.exec('ALTER TABLE tasks ADD COLUMN fallback_chain_json TEXT;');
     }
     if (!columns.has('review_json')) {
       this.raw.exec('ALTER TABLE tasks ADD COLUMN review_json TEXT;');
     }
+  }
+
+  /**
+   * 存量任务自动归类迁移：
+   * 为尚无 `project_id` 的历史任务按归一化后的 `target_dir` 自动生成或关联 Project，
+   * 确保旧版本升级后侧栏立刻呈现“项目文件夹 -> 历史会话”而不丢任何记录。
+   */
+  private backfillProjectsFromTasks(): void {
+    const orphans = this.raw
+      .prepare('SELECT id, target_dir, is_git_repo, created_at, updated_at FROM tasks WHERE project_id IS NULL')
+      .all() as Array<{
+      id: unknown;
+      target_dir: unknown;
+      is_git_repo: unknown;
+      created_at: unknown;
+      updated_at: unknown;
+    }>;
+
+    if (orphans.length === 0) return;
+
+    const findProject = this.raw.prepare('SELECT id, updated_at FROM projects WHERE root_path = ?');
+    const insertProject = this.raw.prepare(
+      `INSERT INTO projects (
+        id, name, root_path, is_git_repo, pinned, worktree_hooks_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 0, NULL, ?, ?)`,
+    );
+    const updateProjectTime = this.raw.prepare('UPDATE projects SET updated_at = MAX(updated_at, ?) WHERE id = ?');
+    const linkTask = this.raw.prepare('UPDATE tasks SET project_id = ? WHERE id = ?');
+
+    this.transaction(() => {
+      for (const row of orphans) {
+        const rawDir = String(row.target_dir);
+        const rootPath = path.resolve(rawDir);
+        const createdAt = Number(row.created_at);
+        const updatedAt = Number(row.updated_at);
+        const existing = findProject.get(rootPath) as { id: unknown } | undefined;
+
+        let projectId: string;
+        if (existing !== undefined) {
+          projectId = String(existing.id);
+          updateProjectTime.run(updatedAt, projectId);
+        } else {
+          projectId = randomUUID();
+          const name = path.basename(rootPath) || rootPath;
+          insertProject.run(
+            projectId,
+            name,
+            rootPath,
+            Number(row.is_git_repo) === 1 ? 1 : 0,
+            createdAt,
+            updatedAt,
+          );
+        }
+        linkTask.run(projectId, String(row.id));
+      }
+    });
   }
 
   private seedDefaultEngines(): void {

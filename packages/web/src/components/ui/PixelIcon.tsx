@@ -8,6 +8,8 @@ export type PixelIconName =
   | 'stop'
   | 'send'
   | 'folder'
+  | 'folderOpen'
+  | 'pin'
   | 'branch'
   | 'check'
   | 'bug'
@@ -26,7 +28,10 @@ export type PixelIconName =
   | 'trash'
   | 'alert'
   | 'think'
-  | 'clipboard';
+  | 'clipboard'
+  | 'bell'
+  | 'bellOff'
+  | 'externalLink';
 
 interface PixelIconProps {
   name: PixelIconName;
@@ -303,6 +308,60 @@ function renderGlyph(name: PixelIconName): ReactElement {
           <rect x="2" y="2.5" width="8" height="8.5" />
           <rect x="3.5" y="5" width="5" height="1" fill="var(--px-surface, #FFFDF8)" />
           <rect x="3.5" y="7.5" width="4" height="1" fill="var(--px-surface, #FFFDF8)" />
+        </>
+      );
+    case 'pin':
+      return (
+        <>
+          <rect x="4" y="1" width="4" height="1.5" />
+          <rect x="4.5" y="2.5" width="3" height="3.5" />
+          <rect x="3" y="6" width="6" height="1.5" />
+          <rect x="5.25" y="7.5" width="1.5" height="3.5" />
+        </>
+      );
+    case 'folderOpen':
+      return (
+        <>
+          <rect x="1" y="2" width="4" height="1.5" />
+          <rect x="1" y="3.5" width="9" height="1.5" />
+          <rect x="1" y="5" width="10" height="5" />
+          <rect x="2.5" y="6.5" width="7.5" height="2.2" fill="var(--px-surface, #FFFDF8)" opacity="0.55" />
+        </>
+      );
+    case 'bell':
+      return (
+        <>
+          <rect x="5" y="1" width="2" height="1.5" />
+          <rect x="3" y="2.5" width="6" height="4.5" />
+          <rect x="2" y="7" width="8" height="1.5" />
+          <rect x="4.5" y="9" width="3" height="1.5" />
+        </>
+      );
+    case 'bellOff':
+      return (
+        <>
+          <rect x="5" y="1" width="2" height="1.5" />
+          <rect x="3" y="2.5" width="6" height="4.5" opacity="0.45" />
+          <rect x="2" y="7" width="8" height="1.5" opacity="0.45" />
+          <rect x="1.5" y="2" width="1.5" height="1.5" />
+          <rect x="3" y="3.5" width="1.5" height="1.5" />
+          <rect x="4.5" y="5" width="1.5" height="1.5" />
+          <rect x="6" y="6.5" width="1.5" height="1.5" />
+          <rect x="7.5" y="8" width="1.5" height="1.5" />
+          <rect x="9" y="9.5" width="1.5" height="1.5" />
+        </>
+      );
+    case 'externalLink':
+      return (
+        <>
+          <rect x="6.5" y="1.5" width="4" height="1.5" />
+          <rect x="9" y="1.5" width="1.5" height="4" />
+          <rect x="7" y="3" width="1.5" height="1.5" />
+          <rect x="5.5" y="4.5" width="1.5" height="1.5" />
+          <rect x="2" y="3.5" width="3.5" height="1.5" />
+          <rect x="2" y="3.5" width="1.5" height="6.5" />
+          <rect x="2" y="8.5" width="6.5" height="1.5" />
+          <rect x="7" y="6.5" width="1.5" height="3.5" />
         </>
       );
   }

@@ -114,8 +114,14 @@ export function applySubtaskAssignments(
  */
 export class BossPlanner {
   private readonly activeRuns = new Map<string, ActiveRun>();
+  private onQuotaPaused: ((taskId: string, node: TaskNode, reason: string) => void) | undefined;
 
   constructor(private readonly deps: BossPlannerDeps) {}
+
+  /** 由 MultiAgentOrchestrator 注入：Boss 限流暂停后触发自动备选链调度。 */
+  setOnQuotaPaused(handler: (taskId: string, node: TaskNode, reason: string) => void): void {
+    this.onQuotaPaused = handler;
+  }
 
   isRunning(taskId: string): boolean {
     return this.activeRuns.has(taskId);
@@ -417,7 +423,7 @@ export class BossPlanner {
         }
 
         if (result.quotaExceeded) {
-          this.finishQuota(task.id, node.id, bossEngine.id, quotaEventEmitted, result.errorMessage);
+          this.finishQuota(task.id, node.id, bossEngine.id, quotaEventEmitted, result);
           return;
         }
 
@@ -493,6 +499,8 @@ export class BossPlanner {
     const endedAt = Date.now();
     const cleanReply = replyText.trim();
 
+    this.restoreEngineIfRateLimited(bossEngine.id);
+
     repos.updateNode(node.id, {
       status: 'done',
       sessionId: sessionId ?? null,
@@ -529,6 +537,8 @@ export class BossPlanner {
   ): void {
     const { repos, eventBus } = this.deps;
     const endedAt = Date.now();
+
+    this.restoreEngineIfRateLimited(bossEngine.id);
 
     repos.updateTask(task.id, { plan, updatedAt: endedAt });
     repos.updateNode(node.id, {
@@ -615,10 +625,11 @@ export class BossPlanner {
     nodeId: string,
     agentId: string,
     quotaEventEmitted: boolean,
-    errorMessage: string | undefined,
+    result: AgentRunResult,
   ): void {
     const endedAt = Date.now();
-    this.deps.repos.updateNode(nodeId, { status: 'paused_quota', endedAt });
+    const bubble = result.quotaReason ?? '检测到限流，需要切换引擎或稍后重试';
+    this.deps.repos.updateNode(nodeId, { status: 'paused_quota', endedAt, bubble });
     this.deps.repos.updateTask(taskId, { status: 'paused_quota', updatedAt: endedAt });
 
     if (!quotaEventEmitted) {
@@ -627,10 +638,19 @@ export class BossPlanner {
         nodeId,
         agentId,
         type: 'node.quota_exceeded',
-        summary: '检测到限流，需要切换引擎或稍后重试',
-        payload: { message: errorMessage },
+        summary: bubble,
+        payload: {
+          category: result.quotaCategory,
+          reason: result.quotaReason,
+          message: result.errorMessage,
+        },
       });
     }
+
+    if (result.quotaCategory === 'rate_limit' && this.deps.repos.getEngine(agentId) !== undefined) {
+      this.deps.repos.updateEngineProbe(agentId, 'rate_limited');
+    }
+
     this.deps.eventBus.publish({
       taskId,
       nodeId,
@@ -639,6 +659,18 @@ export class BossPlanner {
       summary: '任务因限流暂停',
       payload: { status: 'paused_quota' },
     });
+
+    const pausedNode = this.deps.repos.getNode(nodeId);
+    if (pausedNode !== undefined) {
+      this.onQuotaPaused?.(taskId, pausedNode, bubble);
+    }
+  }
+
+  private restoreEngineIfRateLimited(engineId: string): void {
+    const engine = this.deps.repos.getEngine(engineId);
+    if (engine !== undefined && engine.status === 'rate_limited') {
+      this.deps.repos.updateEngineProbe(engineId, 'available');
+    }
   }
 
   private finishFailed(taskId: string, nodeId: string, agentId: string, message: string): void {

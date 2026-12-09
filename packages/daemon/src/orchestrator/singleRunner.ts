@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 import type {
   EngineProfile,
+  QuotaReasonCategory,
   SendMessageRequest,
   Task,
   TaskNode,
@@ -74,6 +75,8 @@ interface AgentRunResultLike {
   aborted: boolean;
   quotaExceeded: boolean;
   errorMessage?: string;
+  quotaCategory?: QuotaReasonCategory;
+  quotaReason?: string;
 }
 
 /**
@@ -90,8 +93,14 @@ interface AgentRunResultLike {
  */
 export class SingleAgentRunner {
   private readonly activeRuns = new Map<string, ActiveRun>();
+  private onQuotaPaused: ((taskId: string, node: TaskNode, reason: string) => void) | undefined;
 
   constructor(private readonly deps: SingleRunnerDeps) {}
+
+  /** 由 HandoffService 注入：单 Agent 限流暂停后触发自动备选链调度。 */
+  setOnQuotaPaused(handler: (taskId: string, node: TaskNode, reason: string) => void): void {
+    this.onQuotaPaused = handler;
+  }
 
   async sendMessage(
     taskId: string,
@@ -155,6 +164,74 @@ export class SingleAgentRunner {
     // 后台执行，HTTP 立即返回 202，不阻塞用户后续操作。
     void this.runNodeInBackground(updatedTask, node, engine, adapter, req, controller);
 
+    return { task: updatedTask, node };
+  }
+
+  /**
+   * 同 Worktree 无缝接管：用新引擎新建 single 节点并继续执行 Handoff 提示词。
+   *
+   * 不变量：绝不复用前任引擎的 sessionId（跨引擎会话格式不互通），
+   * 上下文完全由 `HandoffBundle.snapshotMarkdown` 承载。
+   */
+  async resumeFromHandoff(
+    taskId: string,
+    options: {
+      fromNode: TaskNode;
+      toEngineId: string;
+      toModel?: string | null;
+      prompt: string;
+      handoffId: string;
+    },
+  ): Promise<{ task: Task; node: TaskNode }> {
+    const { repos, registry, diffWatcher } = this.deps;
+
+    const task = repos.getTask(taskId);
+    if (task === undefined) throw new TaskNotFoundError(taskId);
+    if (this.activeRuns.has(taskId)) throw new TaskBusyError(taskId);
+
+    const engine = repos.getEngine(options.toEngineId);
+    if (engine === undefined) throw new EngineNotFoundError(options.toEngineId);
+    const adapter = registry.get(engine.adapterType);
+    if (adapter === undefined) throw new AdapterNotAvailableError(engine.adapterType);
+
+    const worktreePath = options.fromNode.worktreePath ?? task.worktreePath ?? task.targetDir;
+    const now = Date.now();
+    const model = options.toModel !== undefined ? options.toModel : task.defaultModel ?? engine.defaultModel;
+    const node: TaskNode = {
+      id: randomUUID(),
+      taskId,
+      role: 'single',
+      title: engine.displayName,
+      engineId: engine.id,
+      model,
+      sessionId: null,
+      worktreePath,
+      status: 'working',
+      dependsOn: [],
+      brief: options.prompt.slice(0, 200),
+      round: repos.listNodes(taskId).length + 1,
+      bubble: '正在接管并继续处理...',
+      startedAt: now,
+      endedAt: null,
+    };
+
+    repos.createNode(node);
+    repos.updateTask(taskId, {
+      defaultEngineId: engine.id,
+      ...(options.toModel === undefined ? {} : { defaultModel: options.toModel }),
+      status: 'running',
+      updatedAt: now,
+    });
+
+    const updatedTask = repos.getTask(taskId);
+    if (updatedTask === undefined) throw new TaskNotFoundError(taskId);
+
+    diffWatcher.watchTask(updatedTask);
+
+    const controller = new AbortController();
+    this.activeRuns.set(taskId, { nodeId: node.id, controller });
+
+    void this.runHandoffInBackground(updatedTask, node, engine, adapter, options.prompt, model, controller);
     return { task: updatedTask, node };
   }
 
@@ -255,6 +332,73 @@ export class SingleAgentRunner {
     await this.finalizeRun(task, node, { result, quotaEventEmitted, engineId: engine.id });
   }
 
+  private async runHandoffInBackground(
+    task: Task,
+    node: TaskNode,
+    engine: EngineProfile,
+    adapter: AgentAdapter,
+    prompt: string,
+    model: string | null,
+    controller: AbortController,
+  ): Promise<void> {
+    const { eventBus, repos, diffWatcher } = this.deps;
+    let quotaEventEmitted = false;
+
+    const onEvent = (event: NormalizedEventDraft): void => {
+      eventBus.publish(event);
+      if (event.type === 'node.step' || event.type === 'node.tool_call' || event.type === 'node.quota_exceeded') {
+        repos.updateNode(node.id, { bubble: event.summary });
+      }
+      if (event.type === 'node.quota_exceeded') {
+        quotaEventEmitted = true;
+      }
+    };
+
+    eventBus.publish({
+      taskId: task.id,
+      nodeId: node.id,
+      agentId: engine.id,
+      type: 'node.started',
+      summary: '接管并继续执行',
+    });
+
+    let result: AgentRunResultLike;
+    try {
+      result = await adapter.run({
+        taskId: task.id,
+        nodeId: node.id,
+        agentId: engine.id,
+        cwd: node.worktreePath ?? task.worktreePath ?? task.targetDir,
+        prompt,
+        binaryPath: engine.binaryPath,
+        model: model ?? undefined,
+        sessionId: undefined,
+        sessionDir: engine.adapterType === 'pi' ? getCrewDeskPiSessionDir() : undefined,
+        ephemeralSession: false,
+        extraArgs: engine.extraArgs,
+        signal: controller.signal,
+        onEvent,
+      });
+    } catch (error) {
+      result = {
+        finalText: '',
+        exitCode: 1,
+        aborted: controller.signal.aborted,
+        quotaExceeded: false,
+        errorMessage: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      this.activeRuns.delete(task.id);
+      try {
+        await diffWatcher.refreshNow(task);
+      } catch (error) {
+        console.error(`[singleRunner] 任务 ${task.id} 接管后 diff 刷新失败:`, error);
+      }
+    }
+
+    await this.finalizeRun(task, node, { result, quotaEventEmitted, engineId: engine.id });
+  }
+
   private async finalizeRun(
     task: Task,
     node: TaskNode,
@@ -278,7 +422,8 @@ export class SingleAgentRunner {
     }
 
     if (result.quotaExceeded) {
-      repos.updateNode(node.id, { status: 'paused_quota', endedAt });
+      const bubble = result.quotaReason ?? '检测到限流，需要切换引擎或稍后重试';
+      repos.updateNode(node.id, { status: 'paused_quota', endedAt, bubble });
       repos.updateTask(task.id, { status: 'paused_quota', updatedAt: endedAt });
 
       // 适配器解析层若已经发出 quota_exceeded，这里不重复推送，保证事件流唯一。
@@ -288,14 +433,33 @@ export class SingleAgentRunner {
           nodeId: node.id,
           agentId: engineId,
           type: 'node.quota_exceeded',
-          summary: '检测到限流，需要切换引擎或稍后重试',
-          payload: { message: result.errorMessage },
+          summary: bubble,
+          payload: {
+            category: result.quotaCategory,
+            reason: result.quotaReason,
+            message: result.errorMessage,
+          },
         });
       }
+
+      // 限流命中后把引擎健康状态标记为 rate_limited，待下次成功执行时自动恢复 available。
+      if (result.quotaCategory === 'rate_limit' && repos.getEngine(engineId) !== undefined) {
+        repos.updateEngineProbe(engineId, 'rate_limited');
+      }
+
+      // 落库完成后才通知 HandoffService，保证自动切换读取到最新的 paused_quota 节点。
+      const pausedNode = repos.getNode(node.id) ?? node;
+      this.onQuotaPaused?.(task.id, pausedNode, bubble);
       return;
     }
 
     if (result.exitCode === 0) {
+      // 成功执行后自动把曾被限流的引擎恢复为 available，避免用户永远卡在 rate_limited。
+      const engine = repos.getEngine(engineId);
+      if (engine !== undefined && engine.status === 'rate_limited') {
+        repos.updateEngineProbe(engineId, 'available');
+      }
+
       repos.updateNode(node.id, { status: 'done', sessionId: result.sessionId ?? null, endedAt });
       // 单 Agent 完成后回到 idle，支持用户继续发下一轮消息（见类注释）。
       repos.updateTask(task.id, { status: 'idle', updatedAt: endedAt });

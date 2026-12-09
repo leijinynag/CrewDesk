@@ -1,8 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 
 import {
   ApprovePlanRequestSchema,
   CreateTaskRequestSchema,
+  GenerateReportRequestSchema,
+  HandoffNodeRequestSchema,
+  LandTaskRequestSchema,
   SendMessageRequestSchema,
   UpdateModeRequestSchema,
   UpdateTaskConfigRequestSchema,
@@ -12,6 +16,8 @@ import {
 import type { Hono } from 'hono';
 
 import type { CrewRepositories } from '../db/repositories.js';
+import type { TaskEventBus } from '../events/eventBus.js';
+import { landTaskChanges } from '../git/codeLanding.js';
 import {
   captureNonGitBaseline,
   cleanupNonGitBaseline,
@@ -20,19 +26,25 @@ import {
 } from '../git/diffWatcher.js';
 import { cleanupTaskWorktree, prepareTaskWorkspace } from '../git/worktreeManager.js';
 import { buildDefaultMultiAgentConfig } from '../orchestrator/bossPlanner.js';
+import type { HandoffService } from '../orchestrator/handoffService.js';
 import type { MultiAgentOrchestrator } from '../orchestrator/multiOrchestrator.js';
 import type { SingleAgentRunner } from '../orchestrator/singleRunner.js';
+import type { ReportGenerator } from '../report/reportGenerator.js';
 
 export interface TaskRouteDeps {
   repos: CrewRepositories;
+  eventBus: TaskEventBus;
   diffWatcher: DiffWatcherManager;
   singleRunner: SingleAgentRunner;
   multiOrchestrator: MultiAgentOrchestrator;
+  handoffService: HandoffService;
+  reportGenerator: ReportGenerator;
+  patchesDir?: string;
 }
 
 /** 任务 CRUD / 消息 / 停止 / diff 路由。 */
 export function registerTaskRoutes(app: Hono, deps: TaskRouteDeps): void {
-  const { repos, diffWatcher, singleRunner, multiOrchestrator } = deps;
+  const { repos, eventBus, diffWatcher, singleRunner, multiOrchestrator, handoffService, reportGenerator } = deps;
 
   app.get('/api/tasks', (c) => {
     return c.json({ tasks: repos.listTasks() });
@@ -45,14 +57,35 @@ export function registerTaskRoutes(app: Hono, deps: TaskRouteDeps): void {
       return c.json({ error: 'engine_not_found', message: `引擎 ${req.engineId} 不存在` }, 400);
     }
 
+    let resolvedTargetDir: string;
+    let existingProject = undefined;
+    if (req.projectId !== undefined) {
+      const project = repos.getProject(req.projectId);
+      if (project === undefined) {
+        return c.json({ error: 'project_not_found', message: `项目 ${req.projectId} 不存在` }, 404);
+      }
+      resolvedTargetDir = project.rootPath;
+      existingProject = project;
+    } else {
+      resolvedTargetDir = path.resolve(req.targetDir!);
+      existingProject = repos.getProjectByRootPath(resolvedTargetDir);
+    }
+
     const taskId = randomUUID();
-    const prepared = await prepareTaskWorkspace(taskId, req.targetDir);
+    const prepared = await prepareTaskWorkspace(taskId, resolvedTargetDir, {
+      dbHooks: existingProject?.worktreeHooks,
+    });
+    const project = repos.ensureProject({
+      rootPath: resolvedTargetDir,
+      isGitRepo: prepared.isGitRepo,
+    });
     const now = Date.now();
 
     const task: Task = {
       id: taskId,
+      projectId: project.id,
       title: req.title,
-      targetDir: req.targetDir,
+      targetDir: resolvedTargetDir,
       isGitRepo: prepared.isGitRepo,
       worktreePath: prepared.worktreePath,
       branchName: prepared.branchName,
@@ -65,17 +98,35 @@ export function registerTaskRoutes(app: Hono, deps: TaskRouteDeps): void {
       multiAgentConfig: null,
       reviewResult: null,
       reportPath: null,
+      fallbackChain: [],
       createdAt: now,
       updatedAt: now,
     };
 
     repos.createTask(task);
+    repos.updateProject(project.id, { updatedAt: now });
+    if (prepared.hooksResult?.executed) {
+      const hr = prepared.hooksResult;
+      const parts: string[] = [];
+      if (hr.copiedFiles.length > 0) parts.push(`拷贝 ${hr.copiedFiles.length} 个文件`);
+      if (hr.symlinkedDirs.length > 0) parts.push(`软链 ${hr.symlinkedDirs.length} 个目录`);
+      if (hr.commandsRun.length > 0) parts.push(`执行 ${hr.commandsRun.length} 条 setup 命令`);
+      if (hr.warnings.length > 0) parts.push(`${hr.warnings.length} 条告警`);
+      eventBus.publish({
+        taskId: task.id,
+        nodeId: 'system',
+        agentId: 'worktree-hooks',
+        type: 'node.step',
+        summary: `Worktree 钩子已执行：${parts.join('，') || '完成'}`,
+        payload: { ...hr },
+      });
+    }
     if (!task.isGitRepo) {
       captureNonGitBaseline(task.id, task.targetDir);
     }
     diffWatcher.watchTask(task);
 
-    return c.json({ task }, 201);
+    return c.json({ task, project }, 201);
   });
 
   app.get('/api/tasks/:id', async (c) => {
@@ -88,8 +139,9 @@ export function registerTaskRoutes(app: Hono, deps: TaskRouteDeps): void {
     const nodes = repos.listNodes(taskId);
     const events = repos.listEventsAfter(taskId, 0);
     const diff = await computeDiffSnapshot(task);
+    const handoffs = repos.listHandoffs(taskId);
 
-    return c.json({ task, nodes, events, diff });
+    return c.json({ task, nodes, events, diff, handoffs });
   });
 
   app.patch('/api/tasks/:id/mode', async (c) => {
@@ -143,11 +195,22 @@ export function registerTaskRoutes(app: Hono, deps: TaskRouteDeps): void {
       }
     }
 
+    // 备选链中的每个引擎也必须真实存在，否则限流时无法完成无人值守切换。
+    if (req.fallbackChain !== undefined) {
+      for (const engineId of req.fallbackChain) {
+        if (repos.getEngine(engineId) === undefined) {
+          return c.json({ error: 'bad_request', message: `引擎 ${engineId} 不存在` }, 400);
+        }
+      }
+    }
+
     const updated = repos.updateTask(taskId, {
+      ...(req.title === undefined ? {} : { title: req.title.trim() }),
       ...(req.defaultEngineId === undefined ? {} : { defaultEngineId: req.defaultEngineId }),
       ...(req.defaultModel === undefined ? {} : { defaultModel: req.defaultModel }),
       ...(req.multiAgentConfig === undefined ? {} : { multiAgentConfig: req.multiAgentConfig }),
       ...(req.autoApprovePlan === undefined ? {} : { autoApprovePlan: req.autoApprovePlan }),
+      ...(req.fallbackChain === undefined ? {} : { fallbackChain: req.fallbackChain }),
       updatedAt: Date.now(),
     });
 
@@ -183,12 +246,31 @@ export function registerTaskRoutes(app: Hono, deps: TaskRouteDeps): void {
     return c.json(result, 202);
   });
 
+  app.get('/api/tasks/:id/handoffs', (c) => {
+    const taskId = c.req.param('id');
+    if (repos.getTask(taskId) === undefined) {
+      return c.json({ error: 'task_not_found', message: `任务 ${taskId} 不存在` }, 404);
+    }
+
+    return c.json({ handoffs: repos.listHandoffs(taskId) });
+  });
+
+  app.post('/api/tasks/:id/nodes/:nodeId/handoff', async (c) => {
+    const taskId = c.req.param('id');
+    const nodeId = c.req.param('nodeId');
+    const req = parseOrThrow(HandoffNodeRequestSchema, await c.req.json(), 'HandoffNodeRequest');
+
+    const result = await handoffService.handoffNode(taskId, nodeId, req);
+    return c.json(result, req.mode === 'snapshot_only' ? 201 : 202);
+  });
+
   app.post('/api/tasks/:id/stop', async (c) => {
     const taskId = c.req.param('id');
     if (repos.getTask(taskId) === undefined) {
       return c.json({ error: 'task_not_found', message: `任务 ${taskId} 不存在` }, 404);
     }
 
+    handoffService.cancelPendingFallback(taskId);
     const [singleStopped, multiStopped] = await Promise.all([
       singleRunner.stopTask(taskId),
       multiOrchestrator.stopTask(taskId),
@@ -205,6 +287,55 @@ export function registerTaskRoutes(app: Hono, deps: TaskRouteDeps): void {
 
     const diff = await computeDiffSnapshot(task);
     return c.json({ diff });
+  });
+
+  app.get('/api/tasks/:id/report', async (c) => {
+    const taskId = c.req.param('id');
+    const refresh = c.req.query('refresh') === '1' || c.req.query('refresh') === 'true';
+    const download = c.req.query('download') === '1' || c.req.query('download') === 'true';
+
+    const report = await reportGenerator.readOrGenerateHtml(taskId, {
+      refresh,
+      enhanceWithAi: false,
+    });
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+    };
+    if (download) {
+      headers['Content-Disposition'] = `attachment; filename="${report.fileName}"`;
+    }
+    return new Response(report.html, { status: 200, headers });
+  });
+
+  app.post('/api/tasks/:id/report', async (c) => {
+    const taskId = c.req.param('id');
+    const rawBody = await c.req.text();
+    const parsedInput: unknown = rawBody.trim().length === 0 ? {} : (JSON.parse(rawBody) as unknown);
+    const req = parseOrThrow(GenerateReportRequestSchema, parsedInput, 'GenerateReportRequest');
+
+    const result = await reportGenerator.generateReport(taskId, req);
+    return c.json(result);
+  });
+
+  app.post('/api/tasks/:id/land', async (c) => {
+    const taskId = c.req.param('id');
+    const req = parseOrThrow(LandTaskRequestSchema, await c.req.json(), 'LandTaskRequest');
+
+    const result = await landTaskChanges(
+      {
+        repos,
+        eventBus,
+        diffWatcher,
+        singleRunner,
+        multiOrchestrator,
+        patchesDir: deps.patchesDir,
+      },
+      taskId,
+      req,
+    );
+    return c.json(result);
   });
 
   app.delete('/api/tasks/:id', async (c) => {

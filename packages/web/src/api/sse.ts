@@ -1,4 +1,5 @@
 import {
+  HIGH_SIGNAL_EVENT_TYPES,
   NormalizedEventSchema,
   NormalizedEventTypeSchema,
   type NormalizedEvent,
@@ -128,5 +129,74 @@ export class TaskSSEClient {
       this.reconnectTimer = null;
       this.connect();
     }, delay);
+  }
+}
+
+/**
+ * 全局高信号事件流客户端（连接 `/api/events`），用于跨任务同步状态与触发桌面/浏览器通知。
+ */
+export class GlobalSSEClient {
+  private readonly onEvent: (event: NormalizedEvent) => void;
+  private reconnectAttempt = 0;
+  private reconnectTimer: number | null = null;
+  private eventSource: EventSource | null = null;
+  private manuallyClosed = false;
+
+  constructor(onEvent: (event: NormalizedEvent) => void) {
+    this.onEvent = onEvent;
+  }
+
+  start(): void {
+    if (typeof EventSource === 'undefined') return;
+    this.manuallyClosed = false;
+    this.connect();
+  }
+
+  close(): void {
+    this.manuallyClosed = true;
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.eventSource?.close();
+    this.eventSource = null;
+  }
+
+  private connect(): void {
+    if (this.manuallyClosed) return;
+    const eventSource = new EventSource('/api/events');
+    this.eventSource = eventSource;
+
+    eventSource.onopen = () => {
+      this.reconnectAttempt = 0;
+    };
+
+    eventSource.onerror = () => {
+      if (this.manuallyClosed) return;
+      this.eventSource?.close();
+      this.eventSource = null;
+      const delay = Math.min(10_000, 1000 * 2 ** this.reconnectAttempt);
+      this.reconnectAttempt += 1;
+      this.reconnectTimer = window.setTimeout(() => {
+        this.reconnectTimer = null;
+        this.connect();
+      }, delay);
+    };
+
+    for (const type of HIGH_SIGNAL_EVENT_TYPES) {
+      eventSource.addEventListener(type, (raw) => {
+        const message = raw as MessageEvent;
+        if (typeof message.data !== 'string') return;
+        try {
+          const data: unknown = JSON.parse(message.data) as unknown;
+          const parsed = NormalizedEventSchema.safeParse(data);
+          if (parsed.success) {
+            this.onEvent(parsed.data);
+          }
+        } catch {
+          // 忽略异常事件帧。
+        }
+      });
+    }
   }
 }

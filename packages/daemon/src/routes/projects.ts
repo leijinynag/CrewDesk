@@ -1,0 +1,129 @@
+import path from 'node:path';
+
+import {
+  CreateProjectRequestSchema,
+  PruneWorktreeRequestSchema,
+  UpdateProjectRequestSchema,
+  parseOrThrow,
+} from '@crewdesk/shared';
+import type { Hono } from 'hono';
+
+import type { CrewRepositories } from '../db/repositories.js';
+import { cleanupNonGitBaseline, type DiffWatcherManager } from '../git/diffWatcher.js';
+import { inspectProjectGit, pruneProjectCrewWorktree } from '../git/projectGitInfo.js';
+import { cleanupTaskWorktree, detectGitRepo } from '../git/worktreeManager.js';
+import type { MultiAgentOrchestrator } from '../orchestrator/multiOrchestrator.js';
+import type { SingleAgentRunner } from '../orchestrator/singleRunner.js';
+
+export interface ProjectRouteDeps {
+  repos: CrewRepositories;
+  diffWatcher: DiffWatcherManager;
+  singleRunner: SingleAgentRunner;
+  multiOrchestrator: MultiAgentOrchestrator;
+}
+
+/**
+ * 项目文件夹管理路由（/api/projects）。
+ *
+ * 安全边界：
+ * - 删除项目仅清理 CrewDesk 数据库记录与（可选的）CrewDesk 自建 Worktree，
+ *   绝不删改用户在磁盘上的项目源码目录。
+ */
+export function registerProjectRoutes(app: Hono, deps: ProjectRouteDeps): void {
+  const { repos, diffWatcher, singleRunner, multiOrchestrator } = deps;
+
+  app.get('/api/projects', (c) => {
+    return c.json({ projects: repos.listProjects() });
+  });
+
+  app.post('/api/projects', async (c) => {
+    const req = parseOrThrow(CreateProjectRequestSchema, await c.req.json(), 'CreateProjectRequest');
+    const resolvedPath = path.resolve(req.rootPath);
+    const detection = await detectGitRepo(resolvedPath);
+    const existing = repos.getProjectByRootPath(resolvedPath);
+
+    const project = repos.ensureProject({
+      rootPath: resolvedPath,
+      isGitRepo: detection.isGitRepo,
+      name: req.name,
+    });
+
+    return c.json({ project }, existing === undefined ? 201 : 200);
+  });
+
+  app.patch('/api/projects/:id', async (c) => {
+    const projectId = c.req.param('id');
+    const existing = repos.getProject(projectId);
+    if (existing === undefined) {
+      return c.json({ error: 'project_not_found', message: `项目 ${projectId} 不存在` }, 404);
+    }
+
+    const req = parseOrThrow(UpdateProjectRequestSchema, await c.req.json(), 'UpdateProjectRequest');
+    const updated = repos.updateProject(projectId, {
+      ...(req.name === undefined ? {} : { name: req.name.trim() }),
+      ...(req.pinned === undefined ? {} : { pinned: req.pinned }),
+      ...(req.worktreeHooks === undefined ? {} : { worktreeHooks: req.worktreeHooks }),
+      updatedAt: Date.now(),
+    });
+
+    return c.json({ project: updated ?? existing });
+  });
+
+  app.delete('/api/projects/:id', async (c) => {
+    const projectId = c.req.param('id');
+    const project = repos.getProject(projectId);
+    if (project === undefined) {
+      return c.json({ error: 'project_not_found', message: `项目 ${projectId} 不存在` }, 404);
+    }
+
+    const cleanupWorktrees = (c.req.query('cleanupWorktrees') ?? 'true') === 'true';
+    const tasks = repos.listTasksByProject(projectId);
+
+    for (const task of tasks) {
+      await singleRunner.stopTask(task.id);
+      await multiOrchestrator.stopTask(task.id);
+      diffWatcher.unwatchTask(task.id);
+      if (cleanupWorktrees && task.isGitRepo) {
+        await cleanupTaskWorktree(task);
+      }
+      if (!task.isGitRepo) {
+        cleanupNonGitBaseline(task.id);
+      }
+    }
+
+    repos.deleteProject(projectId);
+    return c.json({ ok: true, deletedTaskCount: tasks.length });
+  });
+
+  app.get('/api/projects/:id/git', async (c) => {
+    const projectId = c.req.param('id');
+    const project = repos.getProject(projectId);
+    if (project === undefined) {
+      return c.json({ error: 'project_not_found', message: `项目 ${projectId} 不存在` }, 404);
+    }
+
+    const tasks = repos.listTasksByProject(projectId);
+    const info = await inspectProjectGit(project, tasks);
+    if (info.isGitRepo !== project.isGitRepo) {
+      repos.updateProject(projectId, { isGitRepo: info.isGitRepo, updatedAt: Date.now() });
+    }
+    return c.json({ git: info });
+  });
+
+  app.post('/api/projects/:id/worktrees/prune', async (c) => {
+    const projectId = c.req.param('id');
+    const project = repos.getProject(projectId);
+    if (project === undefined) {
+      return c.json({ error: 'project_not_found', message: `项目 ${projectId} 不存在` }, 404);
+    }
+
+    const req = parseOrThrow(PruneWorktreeRequestSchema, await c.req.json(), 'PruneWorktreeRequest');
+    const result = await pruneProjectCrewWorktree(
+      { repos, diffWatcher },
+      project,
+      req.worktreePath,
+      req.deleteBranch,
+    );
+    return c.json({ ok: true, ...result });
+  });
+}

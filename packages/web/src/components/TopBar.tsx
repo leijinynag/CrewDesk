@@ -5,6 +5,7 @@ import type { OrchestrationMode, TaskStatus } from '@crewdesk/shared';
 import { useCrewStore } from '../stores/useCrewStore';
 import { chipClassForTone, TASK_STATUS_META } from '../utils/statusMeta';
 import { PixelAvatar } from './PixelAvatar';
+import { ExternalOpenMenu } from './ui/ExternalOpenMenu';
 import { PixelIcon } from './ui/PixelIcon';
 
 const SSE_DOT_META: Record<'connecting' | 'connected' | 'reconnecting' | 'disconnected', { label: string; dotClass: string }> = {
@@ -20,13 +21,29 @@ export function TopBar(): ReactElement {
   const tasks = useCrewStore((state) => state.tasks);
   const engines = useCrewStore((state) => state.engines);
   const activeTaskId = useCrewStore((state) => state.activeTaskId);
+  const nodesByTask = useCrewStore((state) => state.nodesByTask);
+  const diffByTask = useCrewStore((state) => state.diffByTask);
   const sseStatus = useCrewStore((state) => state.sseStatus);
   const requestSwitchMode = useCrewStore((state) => state.requestSwitchMode);
   const requestSwitchEngine = useCrewStore((state) => state.requestSwitchEngine);
   const stopActiveTask = useCrewStore((state) => state.stopActiveTask);
   const openTeamConfigModal = useCrewStore((state) => state.openTeamConfigModal);
+  const openHandoffModal = useCrewStore((state) => state.openHandoffModal);
+  const openReportModal = useCrewStore((state) => state.openReportModal);
+  const openCommandPalette = useCrewStore((state) => state.openCommandPalette);
+  const notificationsEnabled = useCrewStore((state) => state.notificationsEnabled);
+  const notificationPermission = useCrewStore((state) => state.notificationPermission);
+  const toggleNotifications = useCrewStore((state) => state.toggleNotifications);
 
   const task = tasks.find((item) => item.id === activeTaskId);
+  const nodes = activeTaskId === null ? [] : (nodesByTask[activeTaskId] ?? []);
+  const diff = activeTaskId === null ? undefined : diffByTask[activeTaskId];
+  const pausedQuotaNode =
+    nodes.find((node) => node.status === 'paused_quota') ??
+    (task?.status === 'paused_quota' ? nodes[nodes.length - 1] : undefined);
+  const canPreviewReport =
+    task !== undefined &&
+    (task.status === 'completed' || task.reportPath !== null || (diff?.files.length ?? 0) > 0);
   const engine = task === undefined ? undefined : engines.find((item) => item.id === task.defaultEngineId);
   const isMulti = task?.orchestrationMode === 'multi';
   const isRunning = task !== undefined && RUNNING_STATUSES.includes(task.status);
@@ -38,7 +55,7 @@ export function TopBar(): ReactElement {
   };
 
   return (
-    <header className="flex h-[50px] shrink-0 items-center justify-between gap-2 border-b-2 border-[var(--px-border)] bg-[var(--px-maroon)] px-3.5 text-[var(--px-surface)]">
+    <header className="relative z-30 flex h-[50px] shrink-0 items-center justify-between gap-2 border-b-2 border-[var(--px-border)] bg-[var(--px-maroon)] px-3.5 text-[var(--px-surface)]">
       {/* 左侧：任务标题与分支/路径 */}
       <div className="flex min-w-0 items-center gap-2">
         <div className="min-w-0">
@@ -46,12 +63,13 @@ export function TopBar(): ReactElement {
             {task === undefined ? 'CrewDesk' : task.title}
           </div>
           {task !== undefined ? (
-            <div className="flex items-center gap-1.5 text-[11px] opacity-85">
-              <span className="inline-flex items-center gap-1 rounded border border-[var(--px-gold)]/55 bg-white/10 px-1.5 py-0.5 font-mono">
+            <div className="flex items-center gap-1.5 text-[11px]">
+              <span className="inline-flex items-center gap-1 rounded border border-[var(--px-gold)]/55 bg-white/10 px-1.5 py-0.5 font-mono text-[var(--px-surface)]/90">
                 <PixelIcon name={task.isGitRepo ? 'branch' : 'folder'} size={10} />
                 <span>{task.isGitRepo ? (task.branchName ?? 'worktree') : '目录'}</span>
               </span>
-              <span className="hidden truncate font-mono opacity-75 md:inline">{task.targetDir}</span>
+              <ExternalOpenMenu path={task.worktreePath ?? task.targetDir} variant="topbar" align="left" />
+              <span className="hidden truncate font-mono text-[var(--px-surface)]/70 lg:inline">{task.targetDir}</span>
             </div>
           ) : null}
         </div>
@@ -125,7 +143,67 @@ export function TopBar(): ReactElement {
           </>
         ) : null}
 
-        {/* 极简 SSE 状态指示点（悬停显示连接文案） */}
+        {pausedQuotaNode !== undefined ? (
+          <button
+            type="button"
+            onClick={() => openHandoffModal(pausedQuotaNode.id)}
+            className="px-btn border-[var(--px-border)] bg-[var(--px-red)] py-1 text-white"
+            title="节点因限流或异常冻结，点击导出快照或一键切换引擎接管"
+          >
+            <PixelIcon name="alert" size={11} />
+            <span>额度受限 · 接管</span>
+          </button>
+        ) : null}
+
+        {canPreviewReport ? (
+          <button
+            type="button"
+            onClick={openReportModal}
+            className="px-btn py-1"
+            title="查看离线图文 HTML 验收报告"
+          >
+            <PixelIcon name="file" size={11} />
+            <span className="hidden sm:inline">报告</span>
+          </button>
+        ) : null}
+
+        {/* 极简快速跳转、桌面通知静音开关与 SSE 连接状态点 */}
+        <button
+          type="button"
+          onClick={openCommandPalette}
+          title="快速跳转与命令面板 (⌘K / Ctrl+K)"
+          aria-label="快速跳转"
+          className="hidden items-center gap-1 rounded border border-white/25 bg-black/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-[var(--px-surface)] hover:border-[var(--px-gold)] sm:inline-flex"
+        >
+          <PixelIcon name="search" size={10} />
+          <span>⌘K</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => void toggleNotifications()}
+          title={
+            !notificationsEnabled
+              ? '通知已静音，点击恢复提醒'
+              : notificationPermission === 'denied'
+                ? '浏览器已禁用通知权限，可在站点设置中开启'
+                : notificationPermission === 'default'
+                  ? '点击授权开启桌面通知'
+                  : '桌面通知已开启，点击静音'
+          }
+          aria-label={notificationsEnabled ? '静音通知' : '开启桌面通知'}
+          className={`flex h-6 w-6 items-center justify-center rounded border transition ${
+            notificationsEnabled && notificationPermission !== 'denied'
+              ? 'border-white/25 bg-black/15 text-[var(--px-gold)] hover:border-[var(--px-gold)]'
+              : 'border-white/20 bg-black/10 text-[var(--px-surface)]/55 hover:border-white/40'
+          }`}
+        >
+          <PixelIcon
+            name={notificationsEnabled && notificationPermission !== 'denied' ? 'bell' : 'bellOff'}
+            size={11}
+          />
+        </button>
+
         <span
           title={`实时流：${sseMeta.label}`}
           aria-label={`实时流：${sseMeta.label}`}

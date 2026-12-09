@@ -15,6 +15,7 @@ type NormalizedEventInput = Omit<NormalizedEvent, 'seq' | 'timestamp'> & { times
  */
 export class TaskEventBus {
   private readonly listeners = new Map<string, Set<TaskEventListener>>();
+  private readonly globalListeners = new Set<TaskEventListener>();
 
   constructor(private readonly repos: CrewRepositories) {}
 
@@ -29,6 +30,16 @@ export class TaskEventBus {
           listener(event);
         } catch (error) {
           console.error(`[TaskEventBus] 广播事件 seq=${event.seq} 时订阅者抛错:`, error);
+        }
+      }
+    }
+
+    if (this.globalListeners.size > 0) {
+      for (const listener of [...this.globalListeners]) {
+        try {
+          listener(event);
+        } catch (error) {
+          console.error(`[TaskEventBus] 广播全局事件 seq=${event.seq} 时订阅者抛错:`, error);
         }
       }
     }
@@ -52,12 +63,22 @@ export class TaskEventBus {
     };
   }
 
+  /**
+   * 订阅全部任务的高频/高信号事件（由调用方按需过滤），供全局通知流与未来桌面主进程消费。
+   */
+  subscribeAll(listener: TaskEventListener): () => void {
+    this.globalListeners.add(listener);
+    return () => {
+      this.globalListeners.delete(listener);
+    };
+  }
+
   subscriberCount(taskId?: string): number {
     if (taskId !== undefined) {
       return this.listeners.get(taskId)?.size ?? 0;
     }
 
-    let total = 0;
+    let total = this.globalListeners.size;
     for (const subscribers of this.listeners.values()) {
       total += subscribers.size;
     }

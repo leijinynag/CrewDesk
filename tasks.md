@@ -85,32 +85,32 @@
 
 **阶段目标**：在顶部打开「多 Agent 模式」后展开像素办公室工位舞台，跑通 Boss 制定 Plan → 人工审批 → 多 Worker 子 Worktree 并行编码 → 自动合并/Boss 消解冲突 → Reviewer 验收与自动返工（≤2 轮）完整闭环。
 
-- [ ] **P2-01 实现 Boss 规划引擎与结构化 Plan 校验/重试**
+- [x] **P2-01 实现 Boss 规划引擎与结构化 Plan 校验/重试**
   - **依赖**：`P1-11`
   - **范围**：编写 Boss Planning System Prompt 与输出契约；优先使用引擎 Schema 约束，辅以 fenced JSON 提取 + Zod 校验（解析失败自动回喂错误重试最多 2 次）；支持 `PATCH /api/tasks/:id/mode` 将单 Agent 任务无缝升级为多 Agent 模式。
   - **验收标准**：单测覆盖合法 Plan 解析、畸形 JSON 自动重试、DAG 环检测拦截。
 
-- [ ] **P2-02 实现 Plan 人工审批门禁与全自动开关**
+- [x] **P2-02 实现 Plan 人工审批门禁与全自动开关**
   - **依赖**：`P2-01`
   - **范围**：实现 `PLANNING -> AWAITING_APPROVAL` 暂停状态与 `POST /api/tasks/:id/plan/approve`（支持直接批准、修改某子任务指派模型后批准、或附修改意见打回 Boss 重规划）；支持任务级 `autoApprovePlan` 开关跳过人工确认。
   - **验收标准**：API 测试覆盖“批准开工”“带意见重规划”“勾选全自动直接跳过审批”3 条路径。
 
-- [ ] **P2-03 实现单任务内并行 Sub-Worktree 调度与自动合并引擎**
+- [x] **P2-03 实现单任务内并行 Sub-Worktree 调度与自动合并引擎**
   - **依赖**：`P1-09`, `P2-02`
   - **范围**：实现 DAG 拓扑层级调度器（同层无依赖子任务并发拉起 1..N 个 Worker）；为并行 Worker 分别创建子分支 `cd/task-<id>-<wId>` 与子 worktree（复用依赖软链）；同层全部完成后自动按序合入任务主分支并清理子 worktree；若遇合并冲突，自动定向唤醒 Boss 在任务主 worktree 消解冲突，消解失败则转为 `AWAITING_HUMAN`。
   - **验收标准**：Git 集成测试覆盖“2 个并行 Worker 无冲突自动合并”与“刻意构造同文件冲突 → 触发 Boss 消解/人工升级”两种场景。
 
-- [ ] **P2-04 实现 Reviewer 独立审阅与自动返工循环（上限 2 轮）**
+- [x] **P2-04 实现 Reviewer 独立审阅与自动返工循环（上限 2 轮）**
   - **依赖**：`P2-03`
   - **范围**：合并完成后自动采集完整 `git diff` + Plan 验收清单 + Worker 测试结果喂给配置的 Reviewer Agent，输出结构化 `ReviewResult`（`PASS` / `CHANGES_REQUESTED` + 精确问题列表）；打回时自动定向驱动对应 Worker 返工（上限 2 轮，超限转 `AWAITING_HUMAN`）。
   - **验收标准**：Mock Reviewer 集成测试验证“第 1 轮打回 → Worker 返工 → 第 2 轮通过”与“连续 2 轮未通过 → 停止循环并请求人工介入”。
 
-- [ ] **P2-05 接入 Antigravity (`agy` CLI) / Gemini CLI Adapter**
+- [x] **P2-05 接入 Antigravity (`agy` CLI) / Gemini CLI Adapter**
   - **依赖**：`P1-05`
   - **范围**：实现 `AgyAdapter`（支持本机安装官方 `agy` CLI 或 `gemini` CLI），纳入 `EngineRegistry` 与角色配置下拉列表（默认推荐作为 Boss 引擎），并补充可配置自定义 CLI 命令模板作为通用兜底。
   - **验收标准**：fixture 单测通过；若本机已安装 `agy`/`gemini` 则端到端 smoke test 通过，未安装时界面清晰提示安装指引。
 
-- [ ] **P2-06 前端落地像素办公室工位舞台与 Plan 审批交互**
+- [x] **P2-06 前端落地像素办公室工位舞台与 Plan 审批交互**
   - **依赖**：`P1-12`, `P2-02`, `P2-04`
   - **范围**：
     - 激活顶部「多 Agent 模式」开关：关闭时隐藏舞台保持单 Agent 极简态，开启后平滑展开方案 A 像素办公室工位舞台；
@@ -125,27 +125,27 @@
 
 **阶段目标**：解决多模型实战中的“半路没额度”痛点与“验收后交付审阅/安全合码”闭环。
 
-- [ ] **P3-01 实现多信号限流探测器（`QuotaDetector`）与现场安全冻结**
+- [x] **P3-01 实现多信号限流探测器（`QuotaDetector`）与现场安全冻结**
   - **依赖**：`P1-05`
   - **范围**：在各 Adapter 中统一捕获 HTTP 429、`rate_limit`、`insufficient_quota`、`RESOURCE_EXHAUSTED`、认证失效及心跳超时信号；触发时立即终止失控进程、保留 Worktree 磁盘全部改动、将节点置为 `PAUSED_QUOTA` 并广播 `node.quota_exceeded` 事件。
   - **验收标准**：针对 `codex`/`pi`/`claude` 各自限流报错样本的单元测试全绿，验证现场文件零丢失。
 
-- [ ] **P3-02 实现标准化 Handoff 快照生成器与混合接管机制**
+- [x] **P3-02 实现标准化 Handoff 快照生成器与混合接管机制**
   - **依赖**：`P3-01`, `P1-10`
   - **范围**：实现 `SnapshotBuilder` 自动汇总「任务目标 + 当前节点 Brief + 磁盘真实 `git diff --stat` + 近期关键步骤 + 已踩坑报错记录」为 `HandoffBundle`（存库并支持导出 Markdown）；实现 `POST /api/tasks/:id/nodes/:nodeId/handoff` 在**同一个 Worktree** 唤醒新 Agent 续跑；支持可选的角色/任务级“自动备选链”无人值守切换。
   - **验收标准**：集成测试验证节点触发限流暂停后，导出 `HANDOFF.md` 内容准确反映磁盘改动，一键切到另一个 Agent 后能在同一目录无缝接续完成任务。
 
-- [ ] **P3-03 实现图文并茂的离线单文件 HTML 验收报告生成器**
+- [x] **P3-03 实现图文并茂的离线单文件 HTML 验收报告生成器**
   - **依赖**：`P2-04`, `P1-10`
   - **范围**：构建“确定性采集（真实 `git diff`、文件变更统计、节点耗时与协作轨迹、测试退出码）+ AI 语义增强（分模块白话解读、调用链/架构 Mermaid→SVG 图、Review 拦截隐患摘要）”管线，输出零外部 CDN 依赖的单文件离线 HTML 至 `~/.crewdesk/reports/task-<id>.html`，暴露 `GET /api/tasks/:id/report`。
   - **验收标准**：生成的 HTML 断网在浏览器直接打开样式完整、SVG 图表清晰、Diff 折叠高亮正常且与真实 `git diff` 逐行一致。
 
-- [ ] **P3-04 实现安全代码落地接口（绝不自动 commit/push）**
+- [x] **P3-04 实现安全代码落地接口（绝不自动 commit/push）**
   - **依赖**：`P1-09`, `P3-03`
   - **范围**：实现 `POST /api/tasks/:id/land`，支持 4 种用户显式动作：`merge_uncommitted`（将改动以未提交状态应用回主工作区）、`export_patch`（导出 `.patch`）、`keep_branch`（保留分支仅清理 UI 活跃态）、`discard`（安全清理 worktree 与临时分支）；前置校验主工作区是否存在冲突风险。
   - **验收标准**：Git 集成测试验证 4 种落地动作全部安全可控，且全过程零自动 `git commit` / `git push`。
 
-- [ ] **P3-05 前端落地限流接管弹窗、HTML 报告预览与代码落地操作条**
+- [x] **P3-05 前端落地限流接管弹窗、HTML 报告预览与代码落地操作条**
   - **依赖**：`P2-06`, `P3-02`~`P3-04`
   - **范围**：实现像素风限流告警红点 + 冒汗头像 + Handoff 弹窗（一键复制导出 Markdown / 选新 Agent 无缝接管 / 配置自动备选链）、验收后内嵌 HTML 报告预览模态框（支持浏览器新标签页打开与下载）、以及顶部/底部一键代码落地确认条。
   - **验收标准**：端到端验证手动/限流切换接管、查看离线 HTML 报告、一键将改动安全合回主仓库工作区。
@@ -154,6 +154,22 @@
 
 ## Phase 4（后续迭代）：体验精修与原生桌面端打包
 
+- [x] **P4-00A 项目文件夹模型、SQLite 存量自动迁移与 `/api/projects` CRUD**
+  - **范围**：新增 `Project` 与 `WorktreeHooksConfig` 协议；新增 `projects` 表与 `tasks.project_id` 幂等迁移（启动时自动把存量任务按 `target_dir` 归类）；实现 `/api/projects` 列表、创建、重命名、置顶、删除，以及从项目创建会话和会话重命名。
+- [x] **P4-00B 项目级 Worktree 初始化钩子（`.crewdesk.yaml` + UI 配置）**
+  - **范围**：实现零依赖 `.crewdesk.yaml` 解析与 UI 合并；创建主 Worktree 与并行子 Worktree 时安全执行 `copyFiles`、`symlinkDirs`、`setupCommands` 与环境变量注入，清理前自动摘除自定义软链，禁止路径穿越。
+- [x] **P4-00C 项目 Git 分支与 Worktree 实时检视接口**
+  - **范围**：暴露 `GET /api/projects/:id/git` 与 `POST /api/projects/:id/worktrees/prune`，采集本地分支、当前分支、脏文件数、远端、所有 Worktree 与关联任务，安全清理孤立 CrewDesk Worktree。
+- [x] **P4-00D 左侧边栏项目文件夹模式重构与项目设置弹窗**
+  - **范围**：侧栏重构为紧凑树形「项目文件夹 → 会话列表」（支持置顶、折叠、项目内直接新建会话、会话快速重命名/删除）；新增像素风三页签项目设置弹窗（常规 / Git 与 Worktree / Worktree 钩子）。
+- [x] **P4-01A 外部应用探测、安全直达与全局高信号 SSE 事件流**
+  - **范围**：扩展 `@crewdesk/shared` 外部应用与高信号事件协议；实现 `externalOpener.ts` 跨平台探测及路径白名单校验、`GET /api/system/external-apps`、`POST /api/system/open-external` 与 `GET /api/events` 低带宽跨任务通知流。
+- [x] **P4-01B 桌面友好宿主桥接层与跨任务通知中心**
+  - **范围**：新增 `CrewDeskHostBridge`（`window.__CREWDESK_HOST__` 注入优先级与浏览器 Notification / 标题角标降级）、`notificationCenter` 跃迁去重逻辑，以及 `useCrewStore` 全局 SSE 订阅与通知/过滤偏好持久化。
+- [x] **P4-01C 外部直达下拉按钮、侧栏全局搜索过滤与 `⌘K` 命令面板**
+  - **范围**：在顶栏与项目 Worktree 列表集成外部打开组合按钮；在顶栏新增通知静音开关与 `⌘K` 入口；侧栏支持关键字搜索与状态胶囊过滤；新增 `CommandPaletteModal` 支持键盘模糊跳转。
+- [x] **P4-01D 全量门禁与 `ego-browser` 端到端验收**
+  - **范围**：完成跨任务通知桥接、外部直达菜单、侧栏过滤与 `⌘K` 快速跳转的端到端可视化测试与截图留档，通过全包 `typecheck` / `test` / `build` / `git diff --check`。
 - [ ] **P4-01 方案 A 交互深度打磨**
   - **范围**：支持像素舞台一键折叠、可拖拽分屏比例、Diff 双栏（Side-by-Side）与全屏模式、全局多任务像素办公室总览视图、常用快捷键。
 - [ ] **P4-02 原生桌面端打包（Electron / Tauri）**

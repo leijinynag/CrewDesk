@@ -24,6 +24,10 @@
 - 关键状态机、并发锁、边界保护与协议约束必须写清晰中文注释，解释“为什么”与不变量，不逐行复述代码。
 - 路径与错误消息要清晰可读，不静默吞错。
 
+## 任务进度同步
+
+- 每次完成一个独立模块 / 切片并通过门禁验证后，必须同步更新 `tasks.md` 中对应任务的复选框状态（`- [ ]` → `- [x]`）。
+
 ## 仓库不可变文件
 
-- 禁止修改：`README.md`、`LICENSE`、`.gitignore`、`.editorconfig`、`docs/TECHNICAL_DESIGN.md`、`tasks.md`、`prototypes/ui-prototypes.html`。
+- 禁止修改：`README.md`、`LICENSE`、`.gitignore`、`.editorconfig`、`docs/TECHNICAL_DESIGN.md`、`prototypes/ui-prototypes.html`。

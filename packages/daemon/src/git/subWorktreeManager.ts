@@ -3,7 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import type { Task } from '@crewdesk/shared';
+import type { Task, WorktreeHooksConfig } from '@crewdesk/shared';
+
+import {
+  executeWorktreeHooks,
+  resolveEffectiveWorktreeHooks,
+} from './worktreeHooks.js';
 
 import {
   REUSABLE_DEP_DIRS,
@@ -33,6 +38,7 @@ export interface SubWorktreeHandle {
   worktreePath: string;
   branchName: string;
   baselineHashes: Map<string, string>;
+  extraSymlinkDirs?: string[];
 }
 
 /** 单个 Worker 相对其 sub-worktree 基线的产出增量。 */
@@ -236,7 +242,11 @@ async function buildCleanPatch(worktreePath: string, filePath: string, baseline:
  * - sub-worktree 创建后立即软链复用顶层依赖，并继承主 worktree 的前置 Wave 未提交状态；
  * - 返回的 `baselineHashes` 用于完工时精确剥离前置 Wave 改动，只提取本 Worker 自己的增量。
  */
-export async function createWorkerSubWorktree(task: Task, subtaskId: string): Promise<SubWorktreeHandle> {
+export async function createWorkerSubWorktree(
+  task: Task,
+  subtaskId: string,
+  options?: { dbHooks?: WorktreeHooksConfig | null },
+): Promise<SubWorktreeHandle> {
   if (!task.isGitRepo || task.worktreePath === null || task.branchName === null) {
     throw new Error('仅 Git 仓库任务支持创建子 Worktree');
   }
@@ -269,6 +279,21 @@ export async function createWorkerSubWorktree(task: Task, subtaskId: string): Pr
   }
 
   symlinkReusableDeps(repoRoot, worktreePath);
+
+  const hookResolution = resolveEffectiveWorktreeHooks(repoRoot, options?.dbHooks);
+  if (
+    hookResolution.effectiveHooks.copyFiles.length > 0 ||
+    hookResolution.effectiveHooks.symlinkDirs.length > 0 ||
+    hookResolution.effectiveHooks.setupCommands.length > 0
+  ) {
+    await executeWorktreeHooks({
+      repoRoot,
+      worktreePath,
+      branchName,
+      hooks: hookResolution.effectiveHooks,
+    });
+  }
+
   await inheritUncommittedState(task, worktreePath);
 
   const baselineHashes = await computeBaselineHashes(worktreePath);
@@ -278,6 +303,7 @@ export async function createWorkerSubWorktree(task: Task, subtaskId: string): Pr
     worktreePath,
     branchName,
     baselineHashes,
+    extraSymlinkDirs: hookResolution.effectiveHooks.symlinkDirs,
   };
   baselineContents.set(handle, await computeBaselineContents(worktreePath));
   return handle;
@@ -476,7 +502,7 @@ export async function mergeWorkerDeltasIntoTask(task: Task, deltas: WorkerDelta[
  * - 因此先 `unlink` 链接本身，再让 git 安全移除剩余内容。
  */
 export async function cleanupSubWorktree(handle: SubWorktreeHandle): Promise<void> {
-  unlinkReusableDepSymlinks(handle.worktreePath);
+  unlinkReusableDepSymlinks(handle.worktreePath, handle.extraSymlinkDirs ?? []);
 
   const removeResult = await execGit(['worktree', 'remove', '--force', handle.worktreePath], handle.repoRoot);
   if (removeResult.code !== 0) {

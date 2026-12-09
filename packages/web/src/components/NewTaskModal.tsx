@@ -10,6 +10,8 @@ import { PixelIcon } from './ui/PixelIcon';
 
 export function NewTaskModal(): ReactElement {
   const open = useCrewStore((state) => state.newTaskModalOpen);
+  const newTaskModalProjectId = useCrewStore((state) => state.newTaskModalProjectId);
+  const projects = useCrewStore((state) => state.projects);
   const engines = useCrewStore((state) => state.engines);
   const creatingTask = useCrewStore((state) => state.creatingTask);
   const errorBanner = useCrewStore((state) => state.errorBanner);
@@ -17,6 +19,7 @@ export function NewTaskModal(): ReactElement {
   const closeNewTaskModal = useCrewStore((state) => state.closeNewTaskModal);
 
   const [title, setTitle] = useState('');
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [targetDir, setTargetDir] = useState('');
   const [engineId, setEngineId] = useState('');
   const [model, setModel] = useState('');
@@ -26,40 +29,54 @@ export function NewTaskModal(): ReactElement {
   useEffect(() => {
     if (!open) return;
     setSubmitError(null);
+    setSelectedProjectId(newTaskModalProjectId);
+    if (newTaskModalProjectId !== null) {
+      setTargetDir('');
+    }
     const preferred = engines.find((engine) => engine.status === 'available') ?? engines[0];
     setEngineId(preferred?.id ?? '');
-  }, [open, engines]);
+  }, [open, newTaskModalProjectId, engines]);
 
   if (!open) return <></>;
 
+  const selectedProject =
+    selectedProjectId !== null
+      ? (projects.find((item) => item.id === selectedProjectId) ?? null)
+      : null;
+
   const submit = async (): Promise<void> => {
     setSubmitError(null);
+    const trimmedTitle = title.trim();
+    const trimmedDir = targetDir.trim();
+
+    if (trimmedTitle.length === 0) {
+      setSubmitError('请输入任务标题');
+      return;
+    }
+    if (selectedProject === null && trimmedDir.length === 0) {
+      setSubmitError('请选择所属项目或工作目录');
+      return;
+    }
+    if (engineId.length === 0) {
+      setSubmitError('请选择默认引擎');
+      return;
+    }
+
     const req: CreateTaskRequest = {
-      title: title.trim(),
-      targetDir: targetDir.trim(),
+      title: trimmedTitle,
+      projectId: selectedProject !== null ? selectedProject.id : undefined,
+      targetDir: selectedProject === null ? trimmedDir : undefined,
       engineId,
       model: model.trim().length > 0 ? model.trim() : undefined,
       orchestrationMode: 'single',
       autoApprovePlan: false,
     };
 
-    if (req.title.length === 0) {
-      setSubmitError('请输入任务标题');
-      return;
-    }
-    if (req.targetDir.length === 0) {
-      setSubmitError('请选择工作目录');
-      return;
-    }
-    if (req.engineId.length === 0) {
-      setSubmitError('请选择默认引擎');
-      return;
-    }
-
     const ok = await createTask(req);
     if (ok) {
       setTitle('');
       setTargetDir('');
+      setSelectedProjectId(null);
       setModel('');
       closeNewTaskModal();
     } else {
@@ -87,7 +104,9 @@ export function NewTaskModal(): ReactElement {
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4">
       <div className="px-panel w-full max-w-lg overflow-hidden">
         <div className="flex items-center justify-between border-b-2 border-[var(--px-border)] bg-[var(--px-gold)] px-4 py-2.5">
-          <span className="text-sm font-extrabold text-[var(--px-ink)]">新建任务</span>
+          <span className="truncate text-sm font-extrabold text-[var(--px-ink)]">
+            {selectedProject !== null ? `新建会话 · ${selectedProject.name}` : '新建会话'}
+          </span>
           <button
             type="button"
             onClick={closeNewTaskModal}
@@ -109,26 +128,85 @@ export function NewTaskModal(): ReactElement {
           </label>
 
           <div>
-            <span className="mb-1 block font-bold">工作目录</span>
-            <div className="flex items-stretch gap-2">
-              <div
-                className={`flex min-w-0 flex-1 items-center rounded-[5px] border-2 border-[var(--px-border)] bg-[var(--px-bg)] px-2.5 py-2 font-mono ${
-                  targetDir.length > 0 ? 'text-[var(--px-ink)]' : 'text-[var(--px-muted)]'
-                }`}
-                title={targetDir || '未选择'}
-              >
-                <span className="truncate">{targetDir || '未选择'}</span>
+            <span className="mb-1 block font-bold">所属项目 / 工作目录</span>
+            {selectedProject !== null ? (
+              <div className="flex items-center justify-between gap-2 rounded-[5px] border-2 border-[var(--px-maroon)] bg-[var(--px-bg)] px-2.5 py-2">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <PixelIcon name="folderOpen" size={12} className="shrink-0 text-[var(--px-maroon)]" />
+                    <span className="truncate font-extrabold text-[var(--px-ink)]">
+                      {selectedProject.name}
+                    </span>
+                    <span
+                      className={`px-chip ${
+                        selectedProject.isGitRepo ? 'px-chip--success' : 'px-chip--neutral'
+                      }`}
+                    >
+                      {selectedProject.isGitRepo ? 'Git' : '目录'}
+                    </span>
+                  </div>
+                  <div
+                    title={selectedProject.rootPath}
+                    className="mt-0.5 truncate font-mono text-[11px] text-[var(--px-muted)]"
+                  >
+                    {selectedProject.rootPath}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedProjectId(null);
+                    setTargetDir('');
+                  }}
+                  className="px-btn shrink-0 px-2.5 py-1 text-[11px]"
+                >
+                  更换目录
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => void handlePickDirectory()}
-                disabled={pickingDir || creatingTask}
-                className="px-btn px-btn--gold shrink-0 px-3"
-              >
-                <PixelIcon name="folder" size={12} />
-                <span>{pickingDir ? '选择中…' : '选择目录'}</span>
-              </button>
-            </div>
+            ) : (
+              <div className="space-y-2">
+                {projects.length > 0 ? (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] text-[var(--px-muted)]">已有项目：</span>
+                    {projects.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedProjectId(item.id);
+                          setTargetDir('');
+                        }}
+                        className="px-btn px-2 py-0.5 text-[11px]"
+                        title={item.rootPath}
+                      >
+                        <PixelIcon name="folder" size={10} />
+                        <span>{item.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+
+                <div className="flex items-stretch gap-2">
+                  <div
+                    className={`flex min-w-0 flex-1 items-center rounded-[5px] border-2 border-[var(--px-border)] bg-[var(--px-bg)] px-2.5 py-2 font-mono ${
+                      targetDir.length > 0 ? 'text-[var(--px-ink)]' : 'text-[var(--px-muted)]'
+                    }`}
+                    title={targetDir || '未选择'}
+                  >
+                    <span className="truncate">{targetDir || '未选择'}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handlePickDirectory()}
+                    disabled={pickingDir || creatingTask}
+                    className="px-btn px-btn--gold shrink-0 px-3"
+                  >
+                    <PixelIcon name="folder" size={12} />
+                    <span>{pickingDir ? '选择中…' : '选择目录'}</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           <div>

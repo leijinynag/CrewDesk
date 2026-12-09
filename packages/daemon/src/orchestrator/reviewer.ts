@@ -255,7 +255,14 @@ export interface ReviewRunnerDeps {
  *   超过 1 次仍失败则直接判为 failed，绝不无限重试。
  */
 export class ReviewRunner {
+  private onQuotaPaused: ((taskId: string, node: TaskNode, reason: string) => void) | undefined;
+
   constructor(private readonly deps: ReviewRunnerDeps) {}
+
+  /** 由 MultiAgentOrchestrator 注入：Reviewer 限流暂停后触发自动备选链调度。 */
+  setOnQuotaPaused(handler: (taskId: string, node: TaskNode, reason: string) => void): void {
+    this.onQuotaPaused = handler;
+  }
 
   async runReview(
     taskId: string,
@@ -380,7 +387,7 @@ export class ReviewRunner {
       }
 
       if (result.quotaExceeded) {
-        this.finishQuota(taskId, node.id, reviewerEngine.id, quotaEventEmitted, result.errorMessage);
+        this.finishQuota(taskId, node.id, reviewerEngine.id, quotaEventEmitted, result);
         return { outcome: 'paused_quota' };
       }
 
@@ -393,6 +400,8 @@ export class ReviewRunner {
       try {
         const reviewResult = parseReviewResult(result.finalText);
         const endedAt = Date.now();
+
+        this.restoreEngineIfRateLimited(reviewerEngine.id);
 
         // 审阅结论只写回 reviewResult，任务级状态由 MultiAgentOrchestrator 统一收敛。
         repos.updateTask(taskId, { reviewResult, updatedAt: endedAt });
@@ -468,10 +477,11 @@ export class ReviewRunner {
     nodeId: string,
     agentId: string,
     quotaEventEmitted: boolean,
-    errorMessage: string | undefined,
+    result: AgentRunResult,
   ): void {
     const endedAt = Date.now();
-    this.deps.repos.updateNode(nodeId, { status: 'paused_quota', endedAt });
+    const bubble = result.quotaReason ?? '检测到限流，需要切换引擎或稍后重试';
+    this.deps.repos.updateNode(nodeId, { status: 'paused_quota', endedAt, bubble });
 
     if (!quotaEventEmitted) {
       this.deps.eventBus.publish({
@@ -479,9 +489,29 @@ export class ReviewRunner {
         nodeId,
         agentId,
         type: 'node.quota_exceeded',
-        summary: '检测到限流，需要切换引擎或稍后重试',
-        payload: { message: errorMessage },
+        summary: bubble,
+        payload: {
+          category: result.quotaCategory,
+          reason: result.quotaReason,
+          message: result.errorMessage,
+        },
       });
+    }
+
+    if (result.quotaCategory === 'rate_limit' && this.deps.repos.getEngine(agentId) !== undefined) {
+      this.deps.repos.updateEngineProbe(agentId, 'rate_limited');
+    }
+
+    const pausedNode = this.deps.repos.getNode(nodeId);
+    if (pausedNode !== undefined) {
+      this.onQuotaPaused?.(taskId, pausedNode, bubble);
+    }
+  }
+
+  private restoreEngineIfRateLimited(engineId: string): void {
+    const engine = this.deps.repos.getEngine(engineId);
+    if (engine !== undefined && engine.status === 'rate_limited') {
+      this.deps.repos.updateEngineProbe(engineId, 'available');
     }
   }
 

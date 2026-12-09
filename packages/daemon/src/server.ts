@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { serve } from '@hono/node-server';
 
-import { ProtocolValidationError, type NormalizedEvent } from '@crewdesk/shared';
+import { HIGH_SIGNAL_EVENT_TYPES, ProtocolValidationError, type NormalizedEvent } from '@crewdesk/shared';
 
 import { ProcessManager } from './adapters/processManager.js';
 import { EngineRegistry } from './adapters/registry.js';
@@ -10,9 +10,16 @@ import { openDatabase, type CrewDatabase } from './db/database.js';
 import { CrewRepositories } from './db/repositories.js';
 import { TaskEventBus } from './events/eventBus.js';
 import { DiffWatcherManager } from './git/diffWatcher.js';
+import {
+  DirtyTargetWorkspaceError,
+  LandingConflictError,
+  LandingUnsupportedError,
+} from './git/codeLanding.js';
 import { TargetDirectoryError } from './git/worktreeManager.js';
+import { UnsafeWorktreePruneError } from './git/projectGitInfo.js';
 import { BossPlanner, InvalidPlanStateError } from './orchestrator/bossPlanner.js';
 import { DagScheduler } from './orchestrator/dagScheduler.js';
+import { HandoffService, NodeNotFoundError } from './orchestrator/handoffService.js';
 import { MultiAgentOrchestrator } from './orchestrator/multiOrchestrator.js';
 import { PlanValidationError } from './orchestrator/planParser.js';
 import { ReviewRunner, ReviewValidationError } from './orchestrator/reviewer.js';
@@ -24,9 +31,12 @@ import {
   TaskNotFoundError,
 } from './orchestrator/singleRunner.js';
 import { registerEngineRoutes } from './routes/engines.js';
+import { registerProjectRoutes } from './routes/projects.js';
 import { registerSystemRoutes } from './routes/system.js';
 import { registerTaskRoutes } from './routes/tasks.js';
+import { ReportGenerator } from './report/reportGenerator.js';
 import { DirectoryPickerError } from './system/directoryPicker.js';
+import { ExternalOpenError } from './system/externalOpener.js';
 
 const SERVICE_NAME = 'crewdesk-daemon';
 const SERVICE_VERSION = '0.1.0';
@@ -44,6 +54,11 @@ export interface DaemonAppDeps {
   dagScheduler?: DagScheduler;
   reviewRunner?: ReviewRunner;
   multiOrchestrator?: MultiAgentOrchestrator;
+  handoffService?: HandoffService;
+  reportGenerator?: ReportGenerator;
+  reportsDir?: string;
+  patchesDir?: string;
+  fallbackDelayMs?: number;
   /** 预留：后续切片可注入统一关闭逻辑，当前由 startDaemonServer 的 cleanup 钩子承载。 */
   onShutdown?: () => Promise<void> | void;
   heartbeatIntervalMs?: number;
@@ -52,7 +67,10 @@ export interface DaemonAppDeps {
 export interface DaemonServerOptions {
   port?: number;
   dbPath?: string;
+  reportsDir?: string;
+  patchesDir?: string;
   heartbeatIntervalMs?: number;
+  fallbackDelayMs?: number;
 }
 
 export interface DaemonServerHandle {
@@ -67,6 +85,8 @@ export interface DaemonServerHandle {
   singleRunner: SingleAgentRunner;
   bossPlanner: BossPlanner;
   multiOrchestrator: MultiAgentOrchestrator;
+  handoffService: HandoffService;
+  reportGenerator: ReportGenerator;
   port: number;
   close: () => Promise<void>;
   registerCleanup: (fn: () => Promise<void> | void) => void;
@@ -134,6 +154,40 @@ export function createDaemonApp(deps: DaemonAppDeps): Hono {
     bossPlanner = multiOrchestrator.bossPlanner;
   }
 
+  const handoffService =
+    deps.handoffService ??
+    new HandoffService({
+      repos,
+      eventBus,
+      registry,
+      processManager,
+      singleRunner,
+      multiOrchestrator,
+      fallbackDelayMs: deps.fallbackDelayMs,
+    });
+
+  const reportGenerator =
+    deps.reportGenerator ??
+    new ReportGenerator({
+      repos,
+      eventBus,
+      registry,
+      reportsDir: deps.reportsDir,
+    });
+
+  // 把自动备选链调度接到限流回调上；没有配置 fallbackChain 时 scheduleAutoFallback 会直接返回 false。
+  singleRunner.setOnQuotaPaused((taskId, node, reason) => {
+    handoffService.scheduleAutoFallback(taskId, node, reason);
+  });
+  multiOrchestrator.setOnQuotaPaused((taskId, node, reason) => {
+    handoffService.scheduleAutoFallback(taskId, node, reason);
+  });
+  multiOrchestrator.setOnTaskCompleted((taskId) => {
+    void reportGenerator.generateReport(taskId, { enhanceWithAi: false, force: true }).catch((error: unknown) => {
+      console.error(`[daemon] 任务 ${taskId} 自动生成离线报告失败:`, error);
+    });
+  });
+
   const app = new Hono();
 
   // 本地开发 CORS：只放行回环地址，避免把 Daemon 暴露给任意网页。
@@ -174,7 +228,13 @@ export function createDaemonApp(deps: DaemonAppDeps): Hono {
       return c.json({ error: 'review_validation_failed', message: error.message }, 400);
     }
 
-    if (error instanceof TargetDirectoryError || error instanceof EngineNotFoundError || error instanceof AdapterNotAvailableError) {
+    if (
+      error instanceof TargetDirectoryError ||
+      error instanceof EngineNotFoundError ||
+      error instanceof AdapterNotAvailableError ||
+      error instanceof LandingUnsupportedError ||
+      error instanceof UnsafeWorktreePruneError
+    ) {
       return c.json({ error: 'bad_request', message: error.message }, 400);
     }
 
@@ -182,8 +242,20 @@ export function createDaemonApp(deps: DaemonAppDeps): Hono {
       return c.json({ error: 'task_not_found', message: error.message }, 404);
     }
 
+    if (error instanceof NodeNotFoundError) {
+      return c.json({ error: 'node_not_found', message: error.message }, 404);
+    }
+
     if (error instanceof TaskBusyError) {
       return c.json({ error: 'task_busy', message: error.message }, 409);
+    }
+
+    if (error instanceof DirtyTargetWorkspaceError) {
+      return c.json({ error: 'dirty_target_workspace', message: error.message }, 409);
+    }
+
+    if (error instanceof LandingConflictError) {
+      return c.json({ error: 'landing_conflict', message: error.message }, 409);
     }
 
     if (error instanceof InvalidPlanStateError) {
@@ -192,6 +264,10 @@ export function createDaemonApp(deps: DaemonAppDeps): Hono {
 
     if (error instanceof DirectoryPickerError) {
       return c.json({ error: 'directory_picker_failed', message: error.message }, 500);
+    }
+
+    if (error instanceof ExternalOpenError) {
+      return c.json({ error: 'external_open_failed', message: error.message }, error.status);
     }
 
     // 未知错误必须记录，绝不静默吞掉；对外只暴露有限信息。
@@ -211,8 +287,18 @@ export function createDaemonApp(deps: DaemonAppDeps): Hono {
   });
 
   registerEngineRoutes(app, { repos, registry });
-  registerSystemRoutes(app);
-  registerTaskRoutes(app, { repos, diffWatcher, singleRunner, multiOrchestrator });
+  registerSystemRoutes(app, { repos });
+  registerProjectRoutes(app, { repos, diffWatcher, singleRunner, multiOrchestrator });
+  registerTaskRoutes(app, {
+    repos,
+    eventBus,
+    diffWatcher,
+    singleRunner,
+    multiOrchestrator,
+    handoffService,
+    reportGenerator,
+    patchesDir: deps.patchesDir,
+  });
 
   app.get('/api/tasks/:id/events', (c) => {
     const taskId = c.req.param('id');
@@ -330,6 +416,63 @@ export function createDaemonApp(deps: DaemonAppDeps): Hono {
     });
   });
 
+  const highSignalEventSet = new Set<string>(HIGH_SIGNAL_EVENT_TYPES);
+
+  // 全局高信号事件流：仅广播跨任务状态变化、审批、限流与验收完成等低频关键事件。
+  app.get('/api/events', (c) => {
+    return streamSSE(c, async (stream) => {
+      let writeChain: Promise<void> = Promise.resolve();
+
+      const enqueueGlobalEvent = (event: NormalizedEvent) => {
+        writeChain = writeChain
+          .then(async () => {
+            await stream.writeSSE({
+              id: `${event.taskId}:${event.seq}`,
+              event: event.type,
+              data: JSON.stringify(event),
+            });
+          })
+          .catch((error: unknown) => {
+            console.error('[daemon] 写入全局 SSE 事件失败:', error);
+          });
+      };
+
+      const unsubscribe = eventBus.subscribeAll((event) => {
+        if (!highSignalEventSet.has(event.type)) return;
+        enqueueGlobalEvent(event);
+      });
+
+      const heartbeat = setInterval(() => {
+        writeChain = writeChain
+          .then(async () => {
+            await stream.write(': heartbeat\n\n');
+          })
+          .catch((error: unknown) => {
+            console.error('[daemon] 写入全局 SSE 心跳失败:', error);
+          });
+      }, heartbeatIntervalMs);
+      heartbeat.unref?.();
+
+      const aborted = new Promise<void>((resolve) => {
+        stream.onAbort(() => {
+          clearInterval(heartbeat);
+          unsubscribe();
+          resolve();
+        });
+      });
+
+      writeChain = writeChain
+        .then(async () => {
+          await stream.write(': connected\n\n');
+        })
+        .catch((error: unknown) => {
+          console.error('[daemon] 写入全局 SSE 建连首帧失败:', error);
+        });
+
+      await aborted;
+    });
+  });
+
   return app;
 }
 
@@ -361,6 +504,21 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
     reviewRunner,
   });
   const bossPlanner = multiOrchestrator.bossPlanner;
+  const handoffService = new HandoffService({
+    repos,
+    eventBus,
+    registry,
+    processManager,
+    singleRunner,
+    multiOrchestrator,
+    fallbackDelayMs: options.fallbackDelayMs,
+  });
+  const reportGenerator = new ReportGenerator({
+    repos,
+    eventBus,
+    registry,
+    reportsDir: options.reportsDir,
+  });
   const cleanupFns: Array<() => Promise<void> | void> = [];
 
   const app = createDaemonApp({
@@ -375,6 +533,11 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
     dagScheduler,
     reviewRunner,
     multiOrchestrator,
+    handoffService,
+    reportGenerator,
+    reportsDir: options.reportsDir,
+    patchesDir: options.patchesDir,
+    fallbackDelayMs: options.fallbackDelayMs,
     heartbeatIntervalMs: options.heartbeatIntervalMs,
   });
 
@@ -430,7 +593,8 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
     cleanupFns.push(fn);
   };
 
-  // 退出清理顺序：先中止编排层，再回收子进程组，最后关闭文件监听器。
+  // 退出清理顺序：先清理自动切换定时器，再中止编排层，再回收子进程组，最后关闭文件监听器。
+  registerCleanup(() => handoffService.dispose());
   registerCleanup(() => singleRunner.stopAll());
   registerCleanup(() => bossPlanner.stopAll());
   registerCleanup(() => multiOrchestrator.stopAll());
@@ -449,6 +613,8 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
     singleRunner,
     bossPlanner,
     multiOrchestrator,
+    handoffService,
+    reportGenerator,
     port,
     close,
     registerCleanup,

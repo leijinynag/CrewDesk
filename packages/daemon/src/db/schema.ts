@@ -25,8 +25,20 @@ CREATE TABLE IF NOT EXISTS engine_profiles (
   models_json TEXT
 );
 
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  root_path TEXT NOT NULL UNIQUE,
+  is_git_repo INTEGER NOT NULL,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  worktree_hooks_json TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS tasks (
   id TEXT PRIMARY KEY,
+  project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
   title TEXT NOT NULL,
   target_dir TEXT NOT NULL,
   is_git_repo INTEGER NOT NULL,
@@ -39,6 +51,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   status TEXT NOT NULL,
   plan_json TEXT,
   config_json TEXT,
+  fallback_chain_json TEXT,
   review_json TEXT,
   report_path TEXT,
   created_at INTEGER NOT NULL,

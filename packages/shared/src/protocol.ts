@@ -21,6 +21,16 @@ export type AdapterType = z.infer<typeof AdapterTypeSchema>;
 export const EngineStatusSchema = z.enum(['available', 'unavailable', 'rate_limited', 'unknown']);
 export type EngineStatus = z.infer<typeof EngineStatusSchema>;
 
+/**
+ * 限流 / 异常信号分类。
+ *
+ * - `rate_limit`：HTTP 429 / 额度 / 频率 / 资源耗尽等限流信号；
+ * - `auth_error`：HTTP 401 / 认证失效 / 登录态过期等信号；
+ * - `heartbeat_timeout`：心跳看门狗在长时间无输出时触发的现场冻结信号。
+ */
+export const QuotaReasonCategorySchema = z.enum(['rate_limit', 'auth_error', 'heartbeat_timeout']);
+export type QuotaReasonCategory = z.infer<typeof QuotaReasonCategorySchema>;
+
 /** 任务编排模式：单 Agent 直连（默认）或多 Agent 协同。 */
 export const OrchestrationModeSchema = z.enum(['single', 'multi']);
 export type OrchestrationMode = z.infer<typeof OrchestrationModeSchema>;
@@ -143,6 +153,8 @@ export const MultiAgentConfigSchema = z.object({
   reviewerEngineId: z.string().min(1),
   reviewerModel: z.string().nullable().default(null),
   maxReviewRounds: z.number().int().min(1).max(5).default(2),
+  /** 可选自动备选链：限流时按顺序尝试切换到链中下一个健康引擎。 */
+  fallbackChain: z.array(z.string().min(1)).optional(),
 });
 export type MultiAgentConfig = z.infer<typeof MultiAgentConfigSchema>;
 
@@ -190,6 +202,8 @@ export type ReviewResult = z.infer<typeof ReviewResultSchema>;
  */
 export const TaskSchema = z.object({
   id: z.string().min(1),
+  /** 所属项目 ID；兼容早期未关联项目的数据与单测夹具。 */
+  projectId: z.string().min(1).nullable().optional(),
   title: z.string().min(1),
   targetDir: z.string().min(1),
   isGitRepo: z.boolean(),
@@ -206,6 +220,8 @@ export const TaskSchema = z.object({
   multiAgentConfig: MultiAgentConfigSchema.nullable().default(null),
   reviewResult: ReviewResultSchema.nullable().default(null),
   reportPath: z.string().nullable(),
+  /** 任务级可选自动备选链：多 Agent 模式下优先取 multiAgentConfig.fallbackChain。 */
+  fallbackChain: z.array(z.string().min(1)).optional(),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
 });
@@ -250,6 +266,7 @@ export const NormalizedEventTypeSchema = z.enum([
   'node.completed',
   'node.failed',
   'node.stopped',
+  'node.handoff',
   'diff.updated',
   'user.message',
   // 多 Agent 编排事件：规划就绪/审批、合并与验收等跨节点状态流转。
@@ -261,6 +278,8 @@ export const NormalizedEventTypeSchema = z.enum([
   'merge.conflict',
   'merge.completed',
   'review.completed',
+  'report.ready',
+  'task.landed',
 ]);
 export type NormalizedEventType = z.infer<typeof NormalizedEventTypeSchema>;
 
@@ -301,6 +320,39 @@ export const HandoffBundleSchema = z.object({
 });
 export type HandoffBundle = z.infer<typeof HandoffBundleSchema>;
 
+/**
+ * 节点 Handoff 请求。
+ *
+ * 不变量：`takeover` 模式必须显式给出 `toEngineId`，否则无法路由到具体适配器；
+ * `snapshot_only` 模式只导出快照，不切换引擎。
+ */
+export const HandoffNodeRequestSchema = z
+  .object({
+    mode: z.enum(['snapshot_only', 'takeover']).default('takeover'),
+    toEngineId: z.string().min(1).optional(),
+    toModel: z.string().nullable().optional(),
+    reason: z.string().min(1).optional(),
+    additionalInstruction: z.string().optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.mode === 'takeover' && (value.toEngineId === undefined || value.toEngineId.length === 0)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['toEngineId'],
+        message: 'takeover 模式必须指定目标引擎 toEngineId',
+      });
+    }
+  });
+export type HandoffNodeRequest = z.infer<typeof HandoffNodeRequestSchema>;
+
+/** 节点 Handoff 响应：snapshot_only 仅含 handoff/task；takeover 额外含接替节点。 */
+export const HandoffNodeResponseSchema = z.object({
+  handoff: HandoffBundleSchema,
+  task: TaskSchema,
+  newNode: TaskNodeSchema.optional(),
+});
+export type HandoffNodeResponse = z.infer<typeof HandoffNodeResponseSchema>;
+
 // ---------------------------------------------------------------------------
 // 实时 Diff 快照
 // ---------------------------------------------------------------------------
@@ -329,17 +381,122 @@ export const DiffSnapshotSchema = z.object({
 export type DiffSnapshot = z.infer<typeof DiffSnapshotSchema>;
 
 // ---------------------------------------------------------------------------
+// 项目文件夹与 Worktree 初始化钩子
+// ---------------------------------------------------------------------------
+
+/**
+ * 项目级 Worktree 初始化钩子配置（可来自 `.crewdesk.yaml` 或本机 UI 配置）。
+ *
+ * - `copyFiles`: 从主仓库拷贝相对路径文件到新 Worktree（如 `.env.local`）；
+ * - `symlinkDirs`: 额外需要软链复用的顶层目录（如 `.next/cache`）；
+ * - `setupCommands`: 在新建 Worktree 中按序执行的初始化命令；
+ * - `env`: 注入初始化命令与 Agent 进程的环境变量键值。
+ */
+export const WorktreeHooksConfigSchema = z.object({
+  copyFiles: z.array(z.string().min(1)).default([]),
+  symlinkDirs: z.array(z.string().min(1)).default([]),
+  setupCommands: z.array(z.string().min(1)).default([]),
+  env: z.record(z.string().min(1), z.string()).default({}),
+});
+export type WorktreeHooksConfig = z.infer<typeof WorktreeHooksConfigSchema>;
+
+/** 左侧边栏一级项目文件夹模型（一对多聚合同一仓库/目录的多个会话任务）。 */
+export const ProjectSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  rootPath: z.string().min(1),
+  isGitRepo: z.boolean(),
+  pinned: z.boolean().default(false),
+  worktreeHooks: WorktreeHooksConfigSchema.nullable().default(null),
+  createdAt: z.number().int().nonnegative(),
+  updatedAt: z.number().int().nonnegative(),
+});
+export type Project = z.infer<typeof ProjectSchema>;
+
+export const CreateProjectRequestSchema = z.object({
+  rootPath: z.string().min(1),
+  name: z.string().min(1).optional(),
+});
+export type CreateProjectRequest = z.infer<typeof CreateProjectRequestSchema>;
+
+export const UpdateProjectRequestSchema = z.object({
+  name: z.string().min(1).optional(),
+  pinned: z.boolean().optional(),
+  worktreeHooks: WorktreeHooksConfigSchema.nullable().optional(),
+});
+export type UpdateProjectRequest = z.infer<typeof UpdateProjectRequestSchema>;
+
+export const ProjectGitRemoteSchema = z.object({
+  name: z.string().min(1),
+  url: z.string().min(1),
+});
+export type ProjectGitRemote = z.infer<typeof ProjectGitRemoteSchema>;
+
+export const ProjectGitBranchSchema = z.object({
+  name: z.string().min(1),
+  current: z.boolean(),
+  isCrewBranch: z.boolean(),
+  linkedTaskId: z.string().nullable(),
+  linkedTaskTitle: z.string().nullable(),
+});
+export type ProjectGitBranch = z.infer<typeof ProjectGitBranchSchema>;
+
+export const ProjectGitWorktreeSchema = z.object({
+  path: z.string().min(1),
+  branch: z.string().nullable(),
+  headSha: z.string(),
+  isMain: z.boolean(),
+  isCrewWorktree: z.boolean(),
+  linkedTaskId: z.string().nullable(),
+  linkedTaskTitle: z.string().nullable(),
+  canPrune: z.boolean(),
+});
+export type ProjectGitWorktree = z.infer<typeof ProjectGitWorktreeSchema>;
+
+export const ProjectGitInfoSchema = z.object({
+  projectId: z.string().min(1),
+  isGitRepo: z.boolean(),
+  currentBranch: z.string().nullable(),
+  dirtyCount: z.number().int().nonnegative(),
+  remotes: z.array(ProjectGitRemoteSchema),
+  branches: z.array(ProjectGitBranchSchema),
+  worktrees: z.array(ProjectGitWorktreeSchema),
+  yamlHooksDetected: z.boolean(),
+  yamlHooksPath: z.string().nullable(),
+  effectiveHooks: WorktreeHooksConfigSchema,
+  hookWarnings: z.array(z.string()),
+});
+export type ProjectGitInfo = z.infer<typeof ProjectGitInfoSchema>;
+
+export const PruneWorktreeRequestSchema = z.object({
+  worktreePath: z.string().min(1),
+  deleteBranch: z.boolean().default(true),
+});
+export type PruneWorktreeRequest = z.infer<typeof PruneWorktreeRequestSchema>;
+
+// ---------------------------------------------------------------------------
 // REST API 请求契约
 // ---------------------------------------------------------------------------
 
-export const CreateTaskRequestSchema = z.object({
-  title: z.string().min(1),
-  targetDir: z.string().min(1),
-  engineId: z.string().min(1),
-  model: z.string().optional(),
-  orchestrationMode: OrchestrationModeSchema.default('single'),
-  autoApprovePlan: z.boolean().default(false),
-});
+export const CreateTaskRequestSchema = z
+  .object({
+    title: z.string().min(1),
+    projectId: z.string().min(1).optional(),
+    targetDir: z.string().min(1).optional(),
+    engineId: z.string().min(1),
+    model: z.string().optional(),
+    orchestrationMode: OrchestrationModeSchema.default('single'),
+    autoApprovePlan: z.boolean().default(false),
+  })
+  .superRefine((data, ctx) => {
+    if (data.projectId === undefined && data.targetDir === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['targetDir'],
+        message: 'projectId 与 targetDir 必须至少提供一项',
+      });
+    }
+  });
 export type CreateTaskRequest = z.infer<typeof CreateTaskRequestSchema>;
 
 export const SendMessageRequestSchema = z.object({
@@ -356,12 +513,14 @@ export const UpdateModeRequestSchema = z.object({
 });
 export type UpdateModeRequest = z.infer<typeof UpdateModeRequestSchema>;
 
-/** 更新任务级默认引擎 / 多 Agent 配置 / 审批策略。字段可只传其一，便于前端局部更新。 */
+/** 更新任务级标题 / 默认引擎 / 多 Agent 配置 / 审批策略。字段可只传其一，便于前端局部更新。 */
 export const UpdateTaskConfigRequestSchema = z.object({
+  title: z.string().min(1).optional(),
   defaultEngineId: z.string().min(1).optional(),
   defaultModel: z.string().nullable().optional(),
   multiAgentConfig: MultiAgentConfigSchema.optional(),
   autoApprovePlan: z.boolean().optional(),
+  fallbackChain: z.array(z.string().min(1)).optional(),
 });
 export type UpdateTaskConfigRequest = z.infer<typeof UpdateTaskConfigRequestSchema>;
 
@@ -391,6 +550,141 @@ export const PickDirectoryResponseSchema = z.object({
   path: z.string().min(1).nullable(),
 });
 export type PickDirectoryResponse = z.infer<typeof PickDirectoryResponseSchema>;
+
+// ---------------------------------------------------------------------------
+// 外部应用直达 & 全局高信号事件过滤
+// ---------------------------------------------------------------------------
+
+/** 受允许的本机外部应用白名单枚举（绝不接受自由 shell 命令或路径注入）。 */
+export const ExternalAppIdSchema = z.enum([
+  'cursor',
+  'devin',
+  'vscode',
+  'windsurf',
+  'zed',
+  'antigravity',
+  'iterm',
+  'terminal',
+  'finder',
+]);
+export type ExternalAppId = z.infer<typeof ExternalAppIdSchema>;
+
+export const ExternalAppKindSchema = z.enum(['editor', 'terminal', 'file_manager']);
+export type ExternalAppKind = z.infer<typeof ExternalAppKindSchema>;
+
+export const ExternalAppInfoSchema = z.object({
+  id: ExternalAppIdSchema,
+  label: z.string().min(1),
+  kind: ExternalAppKindSchema,
+  available: z.boolean(),
+});
+export type ExternalAppInfo = z.infer<typeof ExternalAppInfoSchema>;
+
+export const ExternalAppsResponseSchema = z.object({
+  apps: z.array(ExternalAppInfoSchema),
+});
+export type ExternalAppsResponse = z.infer<typeof ExternalAppsResponseSchema>;
+
+export const OpenExternalRequestSchema = z.object({
+  path: z.string().min(1),
+  appId: ExternalAppIdSchema,
+});
+export type OpenExternalRequest = z.infer<typeof OpenExternalRequestSchema>;
+
+export const OpenExternalResponseSchema = z.object({
+  ok: z.literal(true),
+  appId: ExternalAppIdSchema,
+  path: z.string().min(1),
+});
+export type OpenExternalResponse = z.infer<typeof OpenExternalResponseSchema>;
+
+/**
+ * 全局 `/api/events` 高信号事件白名单。
+ *
+ * 为什么过滤掉 `node.text_delta` / `node.thinking` 等高频事件：
+ * - 单任务流式打字事件留给 `/api/tasks/:id/events` 按需消费；
+ * - 全局流同时服务于前端跨任务状态同步与未来桌面托盘/系统通知，仅传输状态跃迁与关键里程碑，保持低带宽高信噪比。
+ */
+export const HIGH_SIGNAL_EVENT_TYPES: readonly NormalizedEventType[] = [
+  'task.status_changed',
+  'plan.ready',
+  'node.quota_exceeded',
+  'node.completed',
+  'node.failed',
+  'review.completed',
+  'report.ready',
+  'task.landed',
+] as const;
+
+// ---------------------------------------------------------------------------
+// 离线 HTML 验收报告
+// ---------------------------------------------------------------------------
+
+/** 单文件报告中 AI 语义增强产出的结构化模块解读。 */
+export const ReportModuleExplanationSchema = z.object({
+  module: z.string().min(1),
+  summary: z.string().min(1),
+  riskLevel: z.enum(['low', 'medium', 'high']).default('low'),
+});
+export type ReportModuleExplanation = z.infer<typeof ReportModuleExplanationSchema>;
+
+/** 单文件报告中 AI 提炼的模块调用 / 协作边。 */
+export const ReportFlowEdgeSchema = z.object({
+  from: z.string().min(1),
+  to: z.string().min(1),
+  label: z.string().optional(),
+});
+export type ReportFlowEdge = z.infer<typeof ReportFlowEdgeSchema>;
+
+/** 报告 AI 语义增强结构，未通过校验时自动降级为纯确定性报告。 */
+export const ReportAiEnrichmentSchema = z.object({
+  executiveSummary: z.string().min(1),
+  designDecisions: z.array(z.string().min(1)).default([]),
+  moduleExplanations: z.array(ReportModuleExplanationSchema).default([]),
+  flowEdges: z.array(ReportFlowEdgeSchema).default([]),
+  riskNotes: z.array(z.string().min(1)).default([]),
+});
+export type ReportAiEnrichment = z.infer<typeof ReportAiEnrichmentSchema>;
+
+/** 手动触发生成报告请求。 */
+export const GenerateReportRequestSchema = z.object({
+  enhanceWithAi: z.boolean().default(true),
+  force: z.boolean().default(true),
+});
+export type GenerateReportRequest = z.infer<typeof GenerateReportRequestSchema>;
+
+/** 生成报告后的元信息响应。 */
+export const GenerateReportResponseSchema = z.object({
+  reportPath: z.string().min(1),
+  generatedAt: z.number().int().nonnegative(),
+  enhancedByAi: z.boolean(),
+});
+export type GenerateReportResponse = z.infer<typeof GenerateReportResponseSchema>;
+
+// ---------------------------------------------------------------------------
+// 安全代码落地（绝不自动 commit / push）
+// ---------------------------------------------------------------------------
+
+/** 人工显式确认的代码落地动作枚举。 */
+export const LandActionSchema = z.enum(['merge_uncommitted', 'export_patch', 'keep_branch', 'discard']);
+export type LandAction = z.infer<typeof LandActionSchema>;
+
+export const LandTaskRequestSchema = z.object({
+  action: LandActionSchema,
+  /** 若主仓库工作区本身已有未提交改动，默认拒绝应用以防误覆盖；勾选后才允许强制尝试。 */
+  allowDirtyTarget: z.boolean().default(false),
+});
+export type LandTaskRequest = z.infer<typeof LandTaskRequestSchema>;
+
+export const LandTaskResponseSchema = z.object({
+  task: TaskSchema,
+  action: LandActionSchema,
+  summary: z.string().min(1),
+  patchPath: z.string().min(1).nullable().default(null),
+  patchContent: z.string().nullable().default(null),
+  branchName: z.string().min(1).nullable().default(null),
+});
+export type LandTaskResponse = z.infer<typeof LandTaskResponseSchema>;
 
 // ---------------------------------------------------------------------------
 // 安全解析入口

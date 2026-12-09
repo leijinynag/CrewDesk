@@ -2,7 +2,11 @@ import { useEffect, type ReactElement } from 'react';
 
 import { ChatDock } from './components/chat/ChatDock';
 import { DiffDrawer } from './components/DiffDrawer';
+import { CommandPaletteModal } from './components/modals/CommandPaletteModal';
 import { ContextSwitchModal } from './components/modals/ContextSwitchModal';
+import { HandoffModal } from './components/modals/HandoffModal';
+import { ProjectSettingsModal } from './components/modals/ProjectSettingsModal';
+import { ReportPreviewModal } from './components/modals/ReportPreviewModal';
 import { TeamConfigModal } from './components/modals/TeamConfigModal';
 import { NewTaskModal } from './components/NewTaskModal';
 import { OfficeScene } from './components/office/OfficeScene';
@@ -18,6 +22,8 @@ export default function App(): ReactElement {
   const errorBanner = useCrewStore((state) => state.errorBanner);
   const clearError = useCrewStore((state) => state.clearError);
   const openNewTaskModal = useCrewStore((state) => state.openNewTaskModal);
+  const addProjectViaPicker = useCrewStore((state) => state.addProjectViaPicker);
+  const creatingProject = useCrewStore((state) => state.creatingProject);
 
   useEffect(() => {
     void bootstrap();
@@ -68,14 +74,25 @@ export default function App(): ReactElement {
                   <rect x="46" y="32" width="16" height="8" fill="#1E293B" />
                   <rect x="49" y="35" width="7" height="2" fill="#F4C95D" />
                 </svg>
-                <button
-                  type="button"
-                  onClick={openNewTaskModal}
-                  className="px-btn px-btn--gold mt-4 px-4 py-2 text-xs font-extrabold"
-                >
-                  <PixelIcon name="plus" size={12} />
-                  新建任务
-                </button>
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void addProjectViaPicker()}
+                    disabled={creatingProject}
+                    className="px-btn px-btn--primary px-4 py-2 text-xs font-extrabold"
+                  >
+                    <PixelIcon name="folder" size={12} />
+                    {creatingProject ? '导入中…' : '导入项目'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={openNewTaskModal}
+                    className="px-btn px-btn--gold px-4 py-2 text-xs font-extrabold"
+                  >
+                    <PixelIcon name="plus" size={12} />
+                    新建会话
+                  </button>
+                </div>
               </div>
             </section>
           ) : (
@@ -90,8 +107,12 @@ export default function App(): ReactElement {
       </div>
 
       <NewTaskModal />
+      <ProjectSettingsModal />
       <TeamConfigModal />
       <ContextSwitchModal />
+      <HandoffModal />
+      <ReportPreviewModal />
+      <CommandPaletteModal />
     </div>
   );
 }

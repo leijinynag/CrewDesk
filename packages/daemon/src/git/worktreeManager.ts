@@ -2,7 +2,14 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import type { Task } from '@crewdesk/shared';
+import type { Task, WorktreeHooksConfig } from '@crewdesk/shared';
+
+import {
+  executeWorktreeHooks,
+  resolveEffectiveWorktreeHooks,
+  resolveSafeRelativePath,
+  type WorktreeHooksExecutionResult,
+} from './worktreeHooks.js';
 
 /**
  * Git Worktree 隔离管理器。
@@ -21,6 +28,7 @@ export interface WorkspacePrepareResult {
   worktreePath: string | null;
   branchName: string | null;
   effectiveCwd: string;
+  hooksResult?: WorktreeHooksExecutionResult;
 }
 
 export interface GitRepoDetection {
@@ -141,6 +149,7 @@ function appendCrewdeskToExclude(gitCommonDir: string): void {
 export async function prepareTaskWorkspace(
   taskId: string,
   targetDir: string,
+  options?: { dbHooks?: WorktreeHooksConfig | null },
 ): Promise<WorkspacePrepareResult> {
   const detection = await detectGitRepo(targetDir);
 
@@ -179,11 +188,33 @@ export async function prepareTaskWorkspace(
 
   symlinkReusableDeps(repoRoot, worktreePath);
 
+  const hookResolution = resolveEffectiveWorktreeHooks(repoRoot, options?.dbHooks);
+  const hasHooks =
+    hookResolution.effectiveHooks.copyFiles.length > 0 ||
+    hookResolution.effectiveHooks.symlinkDirs.length > 0 ||
+    hookResolution.effectiveHooks.setupCommands.length > 0;
+  let hooksResult: WorktreeHooksExecutionResult | undefined;
+
+  if (hasHooks || hookResolution.warnings.length > 0) {
+    const execResult = await executeWorktreeHooks({
+      repoRoot,
+      worktreePath,
+      branchName,
+      hooks: hookResolution.effectiveHooks,
+    });
+    hooksResult = {
+      ...execResult,
+      warnings: [...hookResolution.warnings, ...execResult.warnings],
+      executed: execResult.executed || hookResolution.warnings.length > 0,
+    };
+  }
+
   return {
     isGitRepo: true,
     worktreePath,
     branchName,
     effectiveCwd: worktreePath,
+    ...(hooksResult === undefined ? {} : { hooksResult }),
   };
 }
 
@@ -212,9 +243,20 @@ export function symlinkReusableDeps(repoRoot: string, worktreePath: string): voi
  * - `git worktree remove` 会递归清理 worktree 目录，若让 git 顺着链接删除会把主仓库依赖一并删掉；
  * - 因此必须先在这里 `unlink` 掉链接，再让 git 安全移除剩余内容。
  */
-export function unlinkReusableDepSymlinks(worktreePath: string): void {
+export function unlinkReusableDepSymlinks(
+  worktreePath: string,
+  extraDirs: readonly string[] = [],
+): void {
+  const candidates: string[] = [];
   for (const dep of REUSABLE_DEP_DIRS) {
-    const dest = path.join(worktreePath, dep);
+    candidates.push(path.join(worktreePath, dep));
+  }
+  for (const rel of extraDirs) {
+    const safe = resolveSafeRelativePath(worktreePath, rel);
+    if (safe !== null) candidates.push(safe);
+  }
+
+  for (const dest of candidates) {
     try {
       const stat = fs.lstatSync(dest);
       if (stat.isSymbolicLink()) {
@@ -236,6 +278,7 @@ export function unlinkReusableDepSymlinks(worktreePath: string): void {
  */
 export async function cleanupTaskWorktree(
   task: Pick<Task, 'isGitRepo' | 'targetDir' | 'worktreePath' | 'branchName'>,
+  options?: { extraSymlinkDirs?: string[] },
 ): Promise<void> {
   if (!task.isGitRepo || !task.worktreePath) return;
 
@@ -244,7 +287,12 @@ export async function cleanupTaskWorktree(
   if (commonDir.code !== 0) return;
   const repoRoot = repoRootFromCommonDir(commonDir.stdout.trim());
 
-  unlinkReusableDepSymlinks(task.worktreePath);
+  const repoHooks = resolveEffectiveWorktreeHooks(repoRoot, null);
+  const extraSymlinks = [
+    ...repoHooks.effectiveHooks.symlinkDirs,
+    ...(options?.extraSymlinkDirs ?? []),
+  ];
+  unlinkReusableDepSymlinks(task.worktreePath, extraSymlinks);
 
   await execGit(['worktree', 'remove', '--force', task.worktreePath], repoRoot);
 

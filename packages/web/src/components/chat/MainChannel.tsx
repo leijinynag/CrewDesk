@@ -1,6 +1,6 @@
 import { useMemo, type ReactElement } from 'react';
 
-import type { EngineProfile, NormalizedEvent, Task, TaskNode } from '@crewdesk/shared';
+import type { DiffSnapshot, EngineProfile, LandTaskResponse, NormalizedEvent, Task, TaskNode } from '@crewdesk/shared';
 
 import { useStickToBottom } from '../../hooks/useStickToBottom';
 import type { SendMessageOptions } from '../../stores/useCrewStore';
@@ -12,6 +12,7 @@ import { PlanApprovalCard } from '../stream/PlanApprovalCard';
 import { ReviewSummaryCard } from '../stream/ReviewSummaryCard';
 import { PixelIcon } from '../ui/PixelIcon';
 import { Composer } from './Composer';
+import { LandingBar } from './LandingBar';
 import { NodeTranscript } from './NodeTranscript';
 
 interface MainChannelProps {
@@ -19,13 +20,23 @@ interface MainChannelProps {
   engines: EngineProfile[];
   nodes: TaskNode[];
   events: NormalizedEvent[];
+  diff: DiffSnapshot | undefined;
   openNodeIds: string[];
   sending: boolean;
+  landingBusy: boolean;
+  lastLandResult: LandTaskResponse | null;
+  errorBanner: string | null;
   maximized: boolean;
   onSend: (content: string, options?: SendMessageOptions) => void;
   onSelectInitialEngine: (engineId: string) => void;
   onSelectModel: (model: string | null) => void;
   onOpenTeamConfig: () => void;
+  onOpenReport: () => void;
+  onLand: (
+    action: 'merge_uncommitted' | 'export_patch' | 'keep_branch' | 'discard',
+    allowDirtyTarget?: boolean,
+  ) => Promise<LandTaskResponse | null>;
+  onDismissLandResult: () => void;
   onToggleNodeWindow: (nodeId: string) => void;
   onToggleMaximize: () => void;
 }
@@ -44,13 +55,20 @@ export function MainChannel({
   engines,
   nodes,
   events,
+  diff,
   openNodeIds,
   sending,
+  landingBusy,
+  lastLandResult,
+  errorBanner,
   maximized,
   onSend,
   onSelectInitialEngine,
   onSelectModel,
   onOpenTeamConfig,
+  onOpenReport,
+  onLand,
+  onDismissLandResult,
   onToggleNodeWindow,
   onToggleMaximize,
 }: MainChannelProps): ReactElement {
@@ -228,6 +246,17 @@ export function MainChannel({
           ↓ 新消息
         </button>
       ) : null}
+
+      <LandingBar
+        task={task}
+        diff={diff}
+        landingBusy={landingBusy}
+        lastLandResult={lastLandResult}
+        errorBanner={errorBanner}
+        onOpenReport={onOpenReport}
+        onLand={onLand}
+        onDismissResult={onDismissLandResult}
+      />
 
       <Composer
         task={task}

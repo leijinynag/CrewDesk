@@ -13,6 +13,7 @@ interface ChatWindowProps {
   engine: EngineProfile | undefined;
   events: NormalizedEvent[];
   maximized: boolean;
+  onHandoff: () => void;
   onClose: () => void;
   onToggleMaximize: () => void;
 }
@@ -28,6 +29,7 @@ export function ChatWindow({
   engine,
   events,
   maximized,
+  onHandoff,
   onClose,
   onToggleMaximize,
 }: ChatWindowProps): ReactElement {
@@ -65,14 +67,29 @@ export function ChatWindow({
           <span className={chipClassForTone(statusMeta.tone)}>{statusMeta.label}</span>
         </div>
 
-        <button
-          type="button"
-          onClick={onClose}
-          title="关闭窗口"
-          className="px-btn px-btn--ghost px-btn--icon h-6 w-6"
-        >
-          <PixelIcon name="close" size={11} />
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={onHandoff}
+            title="导出 Handoff 快照或切换引擎接管该节点"
+            className={`px-btn py-0.5 text-[11px] ${
+              node.status === 'paused_quota'
+                ? 'border-[var(--px-red)] bg-[var(--px-red)] text-white'
+                : 'px-btn--ghost'
+            }`}
+          >
+            <PixelIcon name="refresh" size={10} />
+            <span>接管</span>
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            title="关闭窗口"
+            className="px-btn px-btn--ghost px-btn--icon h-6 w-6"
+          >
+            <PixelIcon name="close" size={11} />
+          </button>
+        </div>
       </div>
 
       {/* 独立滚动内容区 */}

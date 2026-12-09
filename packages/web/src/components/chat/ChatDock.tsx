@@ -18,12 +18,20 @@ export function ChatDock(): ReactElement | null {
   const engines = useCrewStore((state) => state.engines);
   const nodesByTask = useCrewStore((state) => state.nodesByTask);
   const eventsByTask = useCrewStore((state) => state.eventsByTask);
+  const diffByTask = useCrewStore((state) => state.diffByTask);
   const openChatNodeIdsByTask = useCrewStore((state) => state.openChatNodeIdsByTask);
   const maximizedChatNodeId = useCrewStore((state) => state.maximizedChatNodeId);
   const sending = useCrewStore((state) => state.sending);
+  const landingBusy = useCrewStore((state) => state.landingBusy);
+  const lastLandResult = useCrewStore((state) => state.lastLandResult);
+  const errorBanner = useCrewStore((state) => state.errorBanner);
   const sendMessage = useCrewStore((state) => state.sendMessage);
   const updateTaskConfig = useCrewStore((state) => state.updateTaskConfig);
   const openTeamConfigModal = useCrewStore((state) => state.openTeamConfigModal);
+  const openHandoffModal = useCrewStore((state) => state.openHandoffModal);
+  const openReportModal = useCrewStore((state) => state.openReportModal);
+  const landActiveTask = useCrewStore((state) => state.landActiveTask);
+  const clearLastLandResult = useCrewStore((state) => state.clearLastLandResult);
   const openChatWindow = useCrewStore((state) => state.openChatWindow);
   const closeChatWindow = useCrewStore((state) => state.closeChatWindow);
   const toggleMaximizeChatWindow = useCrewStore((state) => state.toggleMaximizeChatWindow);
@@ -34,6 +42,7 @@ export function ChatDock(): ReactElement | null {
   const task = tasks.find((t) => t.id === activeTaskId);
   const nodes = activeTaskId === null ? [] : (nodesByTask[activeTaskId] ?? []);
   const events = activeTaskId === null ? [] : (eventsByTask[activeTaskId] ?? []);
+  const diff = activeTaskId === null ? undefined : diffByTask[activeTaskId];
   const openIds = activeTaskId === null ? [] : (openChatNodeIdsByTask[activeTaskId] ?? []);
 
   // 新开窗口时平滑滚动到最右端，让用户立即看到刚打开的 Agent 窗口
@@ -64,8 +73,12 @@ export function ChatDock(): ReactElement | null {
           engines={engines}
           nodes={nodes}
           events={events}
+          diff={diff}
           openNodeIds={openIds}
           sending={sending}
+          landingBusy={landingBusy}
+          lastLandResult={lastLandResult}
+          errorBanner={errorBanner}
           maximized={mainMaximized}
           onSend={(content, options) => void sendMessage(content, options)}
           onSelectInitialEngine={(engineId) => void updateTaskConfig({ defaultEngineId: engineId })}
@@ -86,6 +99,9 @@ export function ChatDock(): ReactElement | null {
             }
           }}
           onOpenTeamConfig={openTeamConfigModal}
+          onOpenReport={openReportModal}
+          onLand={(action, allowDirtyTarget) => landActiveTask({ action, allowDirtyTarget: allowDirtyTarget ?? false })}
+          onDismissLandResult={clearLastLandResult}
           onToggleNodeWindow={(nodeId) =>
             openIds.includes(nodeId) ? closeChatWindow(task.id, nodeId) : openChatWindow(task.id, nodeId)
           }
@@ -105,6 +121,7 @@ export function ChatDock(): ReactElement | null {
             engine={engine}
             events={nodeEvents}
             maximized={maximizedChatNodeId === node.id}
+            onHandoff={() => openHandoffModal(node.id)}
             onClose={() => closeChatWindow(task.id, node.id)}
             onToggleMaximize={() => toggleMaximizeChatWindow(node.id)}
           />

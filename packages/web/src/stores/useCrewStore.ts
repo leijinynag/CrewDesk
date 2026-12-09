@@ -1,24 +1,42 @@
 import {
   BossPlanSchema,
   DiffSnapshotSchema,
+  ExternalAppIdSchema,
   ReviewResultSchema,
   TaskStatusSchema,
   type ApprovePlanRequest,
+  type CreateProjectRequest,
   type CreateTaskRequest,
   type DiffSnapshot,
   type EngineProfile,
+  type ExternalAppId,
+  type ExternalAppInfo,
+  type HandoffBundle,
+  type HandoffNodeRequest,
+  type LandTaskRequest,
+  type LandTaskResponse,
   type NormalizedEvent,
   type OrchestrationMode,
+  type Project,
   type Task,
   type TaskNode,
   type TaskStatus,
+  type UpdateProjectRequest,
   type UpdateTaskConfigRequest,
 } from '@crewdesk/shared';
 import { z } from 'zod';
 import { create } from 'zustand';
 
 import * as api from '../api/client';
-import { TaskSSEClient, type SseConnectionStatus } from '../api/sse';
+import { GlobalSSEClient, TaskSSEClient, type SseConnectionStatus } from '../api/sse';
+import { getHostBridge, type NotificationPermissionState } from '../platform/desktopBridge';
+import {
+  ACTIVE_TASK_STATUSES,
+  ATTENTION_TASK_STATUSES,
+  countAttentionTasks,
+  evaluateTaskNotification,
+  extractTaskStatusFromEvent,
+} from '../platform/notificationCenter';
 
 const UI_PREFS_KEY = 'crewdesk:ui-prefs:v1';
 
@@ -28,6 +46,9 @@ const UiPrefsSchema = z.object({
   officeHeight: z.number().int().min(120).max(380).default(240),
   officeCollapsed: z.boolean().default(false),
   sidebarCollapsed: z.boolean().default(false),
+  collapsedProjectIds: z.array(z.string().min(1)).default([]),
+  preferredExternalApp: ExternalAppIdSchema.nullable().default(null),
+  notificationsEnabled: z.boolean().default(true),
 });
 export type UiPrefs = z.infer<typeof UiPrefsSchema>;
 
@@ -37,6 +58,9 @@ const DEFAULT_UI_PREFS: UiPrefs = {
   officeHeight: 240,
   officeCollapsed: false,
   sidebarCollapsed: false,
+  collapsedProjectIds: [],
+  preferredExternalApp: null,
+  notificationsEnabled: true,
 };
 
 /**
@@ -78,19 +102,135 @@ export type ContextSwitchPrompt =
 /**
  * 前端数据态（与 Zustand actions 分离，便于对 `reduceTaskEvent` 做纯函数单测）。
  */
+export interface ProjectGroup {
+  project: Project;
+  tasks: Task[];
+}
+
+/** 按置顶优先 + 最近更新降序排列项目，并把任务归组到所属项目下。 */
+export function groupTasksByProject(projects: Project[], tasks: Task[]): ProjectGroup[] {
+  const sortedProjects = [...projects].sort(
+    (a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt,
+  );
+  const byProjectId = new Map<string, Task[]>();
+  const ungrouped: Task[] = [];
+
+  for (const task of tasks) {
+    if (task.projectId !== undefined && task.projectId !== null) {
+      const list = byProjectId.get(task.projectId) ?? [];
+      list.push(task);
+      byProjectId.set(task.projectId, list);
+    } else {
+      ungrouped.push(task);
+    }
+  }
+
+  const groups: ProjectGroup[] = sortedProjects.map((project) => ({
+    project,
+    tasks: (byProjectId.get(project.id) ?? []).sort((a, b) => b.updatedAt - a.updatedAt),
+  }));
+
+  // 兜底：若存在尚未带 projectId 的内存任务（如测试夹具），按 targetDir 临时聚合成虚拟组。
+  const orphanBuckets = new Map<string, Task[]>();
+  for (const task of ungrouped) {
+    const list = orphanBuckets.get(task.targetDir) ?? [];
+    list.push(task);
+    orphanBuckets.set(task.targetDir, list);
+  }
+  for (const [dir, list] of orphanBuckets.entries()) {
+    const segs = dir.split('/').filter((s) => s.length > 0);
+    groups.push({
+      project: {
+        id: `orphan:${dir}`,
+        name: segs[segs.length - 1] ?? dir,
+        rootPath: dir,
+        isGitRepo: list[0]?.isGitRepo ?? false,
+        pinned: false,
+        worktreeHooks: null,
+        createdAt: list[0]?.createdAt ?? 0,
+        updatedAt: Math.max(...list.map((t) => t.updatedAt)),
+      },
+      tasks: list.sort((a, b) => b.updatedAt - a.updatedAt),
+    });
+  }
+
+  return groups;
+}
+
+export type SidebarStatusFilter = 'all' | 'active' | 'attention' | 'completed';
+
+/**
+ * 按关键字与任务状态胶囊过滤项目分组：
+ * - 命中项目名或路径时保留该项目下符合状态过滤的会话（无项目过滤词时只保留命中的会话）；
+ * - 纯状态过滤模式下，自动隐藏不包含匹配会话的空项目组。
+ */
+export function filterProjectGroups(
+  groups: readonly ProjectGroup[],
+  query: string,
+  statusFilter: SidebarStatusFilter,
+): ProjectGroup[] {
+  const q = query.trim().toLowerCase();
+  if (q.length === 0 && statusFilter === 'all') {
+    return [...groups];
+  }
+
+  const matchesStatus = (task: Task): boolean => {
+    switch (statusFilter) {
+      case 'active':
+        return ACTIVE_TASK_STATUSES.includes(task.status);
+      case 'attention':
+        return ATTENTION_TASK_STATUSES.includes(task.status);
+      case 'completed':
+        return task.status === 'completed';
+      case 'all':
+      default:
+        return true;
+    }
+  };
+
+  const result: ProjectGroup[] = [];
+  for (const group of groups) {
+    const { project, tasks } = group;
+    const projectMatches =
+      q.length > 0 &&
+      (project.name.toLowerCase().includes(q) || project.rootPath.toLowerCase().includes(q));
+
+    const filteredTasks = tasks.filter((task) => {
+      if (!matchesStatus(task)) return false;
+      if (q.length === 0 || projectMatches) return true;
+      return (
+        task.title.toLowerCase().includes(q) ||
+        (task.branchName ?? '').toLowerCase().includes(q) ||
+        task.targetDir.toLowerCase().includes(q)
+      );
+    });
+
+    if (filteredTasks.length > 0 || (statusFilter === 'all' && projectMatches)) {
+      result.push({ project, tasks: filteredTasks });
+    }
+  }
+  return result;
+}
+
 export interface CrewDataState {
   engines: EngineProfile[];
+  projects: Project[];
   tasks: Task[];
   activeTaskId: string | null;
   nodesByTask: Record<string, TaskNode[]>;
   eventsByTask: Record<string, NormalizedEvent[]>;
   diffByTask: Record<string, DiffSnapshot | undefined>;
+  handoffsByTask: Record<string, HandoffBundle[]>;
   sseStatus: SseConnectionStatus;
   probing: boolean;
+  creatingProject: boolean;
   creatingTask: boolean;
   sending: boolean;
   errorBanner: string | null;
   newTaskModalOpen: boolean;
+  newTaskModalProjectId: string | null;
+  projectSettingsModalId: string | null;
+  collapsedProjectIds: string[];
   /** 每个任务当前已打开的独立 Agent 对话窗口列表（按打开顺序挤压并排）。 */
   openChatNodeIdsByTask: Record<string, string[]>;
   /** 当前双击最大化的窗口节点 id；null 表示正常挤压并排。 */
@@ -109,8 +249,22 @@ export interface CrewDataState {
   sidebarCollapsed: boolean;
   teamConfigModalOpen: boolean;
   contextSwitchModal: ContextSwitchPrompt;
+  handoffModalNodeId: string | null;
+  handoffBusy: boolean;
+  reportModalOpen: boolean;
+  generatingReport: boolean;
+  landingBusy: boolean;
+  lastLandResult: LandTaskResponse | null;
   approvingPlan: boolean;
   savingConfig: boolean;
+  /** 宿主机已探测到的外部编辑器 / 终端 / 文件管理器列表。 */
+  externalApps: ExternalAppInfo[];
+  preferredExternalApp: ExternalAppId | null;
+  notificationsEnabled: boolean;
+  notificationPermission: NotificationPermissionState;
+  commandPaletteOpen: boolean;
+  sidebarQuery: string;
+  sidebarStatusFilter: SidebarStatusFilter;
 }
 
 export interface SendMessageOptions {
@@ -124,6 +278,16 @@ interface CrewActions {
   probeEngines(): Promise<void>;
   selectTask(taskId: string): Promise<void>;
   createTask(req: CreateTaskRequest): Promise<boolean>;
+  addProjectViaPicker(): Promise<Project | null>;
+  createProject(req: CreateProjectRequest): Promise<Project | null>;
+  updateProject(projectId: string, req: UpdateProjectRequest): Promise<boolean>;
+  toggleProjectPinned(projectId: string): Promise<boolean>;
+  deleteProject(projectId: string, cleanupWorktrees?: boolean): Promise<boolean>;
+  toggleProjectCollapsed(projectId: string): void;
+  openProjectSettings(projectId: string): void;
+  closeProjectSettings(): void;
+  openNewTaskModalForProject(projectId: string): void;
+  renameTask(taskId: string, title: string): Promise<boolean>;
   sendMessage(content: string, options?: SendMessageOptions): Promise<void>;
   stopActiveTask(): Promise<void>;
   toggleOrchestrationMode(mode: OrchestrationMode): Promise<void>;
@@ -143,6 +307,14 @@ interface CrewActions {
   toggleSidebarCollapsed(): void;
   openTeamConfigModal(): void;
   closeTeamConfigModal(): void;
+  openHandoffModal(nodeId: string): void;
+  closeHandoffModal(): void;
+  handoffNode(nodeId: string, req: HandoffNodeRequest): Promise<boolean>;
+  openReportModal(): void;
+  closeReportModal(): void;
+  generateReport(enhanceWithAi?: boolean): Promise<boolean>;
+  landActiveTask(req: LandTaskRequest): Promise<LandTaskResponse | null>;
+  clearLastLandResult(): void;
   updateTaskConfig(req: UpdateTaskConfigRequest): Promise<boolean>;
   approveTaskPlan(req: ApprovePlanRequest): Promise<boolean>;
   refreshDiff(): Promise<void>;
@@ -150,6 +322,15 @@ interface CrewActions {
   clearError(): void;
   openNewTaskModal(): void;
   closeNewTaskModal(): void;
+  refreshExternalApps(): Promise<void>;
+  openExternal(targetPath: string, appId?: ExternalAppId): Promise<boolean>;
+  toggleNotifications(): Promise<void>;
+  requestNotificationPermission(): Promise<NotificationPermissionState>;
+  openCommandPalette(): void;
+  closeCommandPalette(): void;
+  toggleCommandPalette(): void;
+  setSidebarQuery(query: string): void;
+  setSidebarStatusFilter(filter: SidebarStatusFilter): void;
   dispose(): void;
 }
 
@@ -170,6 +351,13 @@ const NODE_EVENT_TYPES = new Set<NormalizedEvent['type']>([
 
 /** 当前活跃任务的 SSE 客户端，模块级单例，任务切换 / 页面卸载时彻底释放。 */
 let activeSse: TaskSSEClient | null = null;
+let globalSse: GlobalSSEClient | null = null;
+const notificationDedupe = new Map<string, number>();
+
+function syncHostBadge(tasks: readonly Task[]): void {
+  if (typeof window === 'undefined') return;
+  getHostBridge().setBadgeCount(countAttentionTasks(tasks));
+}
 
 function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -306,6 +494,39 @@ export function reduceTaskEvent(state: CrewDataState, event: NormalizedEvent): C
     }
   }
 
+  if (event.type === 'report.ready') {
+    const reportPath = event.payload?.reportPath;
+    if (typeof reportPath === 'string' && reportPath.length > 0) {
+      next = {
+        ...next,
+        tasks: next.tasks.map((task) =>
+          task.id === taskId ? { ...task, reportPath, updatedAt: event.timestamp } : task,
+        ),
+      };
+    }
+  }
+
+  if (event.type === 'task.landed') {
+    const action = event.payload?.action;
+    if (action === 'discard') {
+      next = {
+        ...next,
+        tasks: next.tasks.map((task) =>
+          task.id === taskId
+            ? { ...task, worktreePath: null, branchName: null, status: 'stopped', updatedAt: event.timestamp }
+            : task,
+        ),
+      };
+    } else if (action === 'merge_uncommitted') {
+      next = {
+        ...next,
+        tasks: next.tasks.map((task) =>
+          task.id === taskId ? { ...task, status: 'completed', updatedAt: event.timestamp } : task,
+        ),
+      };
+    }
+  }
+
   if (NODE_EVENT_TYPES.has(event.type)) {
     const nodes = next.nodesByTask[taskId] ?? [];
     next = {
@@ -337,17 +558,23 @@ const persistedPrefs = loadUiPrefs();
 
 const initialDataState: CrewDataState = {
   engines: [],
+  projects: [],
   tasks: [],
   activeTaskId: null,
   nodesByTask: {},
   eventsByTask: {},
   diffByTask: {},
+  handoffsByTask: {},
   sseStatus: 'disconnected',
   probing: false,
+  creatingProject: false,
   creatingTask: false,
   sending: false,
   errorBanner: null,
   newTaskModalOpen: false,
+  newTaskModalProjectId: null,
+  projectSettingsModalId: null,
+  collapsedProjectIds: persistedPrefs.collapsedProjectIds,
   openChatNodeIdsByTask: {},
   maximizedChatNodeId: null,
   diffDrawerOpen: persistedPrefs.diffDrawerOpen,
@@ -358,8 +585,22 @@ const initialDataState: CrewDataState = {
   sidebarCollapsed: persistedPrefs.sidebarCollapsed,
   teamConfigModalOpen: false,
   contextSwitchModal: null,
+  handoffModalNodeId: null,
+  handoffBusy: false,
+  reportModalOpen: false,
+  generatingReport: false,
+  landingBusy: false,
+  lastLandResult: null,
   approvingPlan: false,
   savingConfig: false,
+  externalApps: [],
+  preferredExternalApp: persistedPrefs.preferredExternalApp,
+  notificationsEnabled: persistedPrefs.notificationsEnabled,
+  notificationPermission:
+    typeof window !== 'undefined' ? getHostBridge().getNotificationPermission() : 'unsupported',
+  commandPaletteOpen: false,
+  sidebarQuery: '',
+  sidebarStatusFilter: 'all',
 };
 
 /** 新节点 / 编排阶段事件的详情补拉节流定时器。 */
@@ -372,6 +613,9 @@ function persistFromState(state: CrewDataState): void {
     officeHeight: state.officeHeight,
     officeCollapsed: state.officeCollapsed,
     sidebarCollapsed: state.sidebarCollapsed,
+    collapsedProjectIds: state.collapsedProjectIds,
+    preferredExternalApp: state.preferredExternalApp,
+    notificationsEnabled: state.notificationsEnabled,
   });
 }
 
@@ -381,8 +625,58 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
   bootstrap: async () => {
     set({ errorBanner: null });
     try {
-      const [enginesRes, tasksRes] = await Promise.all([api.fetchEngines(), api.fetchTasks()]);
-      set({ engines: enginesRes.engines, tasks: tasksRes.tasks });
+      const [enginesRes, tasksRes, projectsRes, appsRes] = await Promise.all([
+        api.fetchEngines(),
+        api.fetchTasks(),
+        api.fetchProjects(),
+        api.fetchExternalApps().catch(() => ({ apps: [] as ExternalAppInfo[] })),
+      ]);
+      const bridge = getHostBridge();
+      set({
+        engines: enginesRes.engines,
+        tasks: tasksRes.tasks,
+        projects: projectsRes.projects,
+        externalApps: appsRes.apps,
+        notificationPermission: bridge.getNotificationPermission(),
+      });
+      syncHostBadge(tasksRes.tasks);
+
+      globalSse?.close();
+      globalSse = new GlobalSSEClient((event) => {
+        const nextStatus = extractTaskStatusFromEvent(event);
+        if (nextStatus !== null) {
+          set((state) => {
+            const exists = state.tasks.some((item) => item.id === event.taskId);
+            if (!exists) return state;
+            const nextTasks = state.tasks.map((item) =>
+              item.id === event.taskId
+                ? { ...item, status: nextStatus, updatedAt: Math.max(item.updatedAt, event.timestamp) }
+                : item,
+            );
+            syncHostBadge(nextTasks);
+            return { tasks: nextTasks };
+          });
+        }
+
+        const current = get();
+        const payload = evaluateTaskNotification(event, {
+          task: current.tasks.find((item) => item.id === event.taskId),
+          activeTaskId: current.activeTaskId,
+          isPageHidden: typeof document !== 'undefined' ? document.visibilityState === 'hidden' : false,
+          notificationsEnabled: current.notificationsEnabled,
+          recentKeys: notificationDedupe,
+        });
+        if (payload !== null) {
+          void getHostBridge().notify({
+            ...payload,
+            onClick: () => {
+              void get().selectTask(event.taskId);
+            },
+          });
+        }
+      });
+      globalSse.start();
+
       void get().probeEngines();
     } catch (error) {
       set({ errorBanner: toErrorMessage(error) });
@@ -412,6 +706,9 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
     set({
       activeTaskId: taskId,
       maximizedChatNodeId: null,
+      handoffModalNodeId: null,
+      reportModalOpen: false,
+      lastLandResult: null,
       sseStatus: 'disconnected',
       errorBanner: null,
     });
@@ -426,6 +723,7 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
         nodesByTask: { ...state.nodesByTask, [taskId]: detail.nodes },
         eventsByTask: { ...state.eventsByTask, [taskId]: detail.events },
         diffByTask: { ...state.diffByTask, [taskId]: detail.diff },
+        handoffsByTask: { ...state.handoffsByTask, [taskId]: detail.handoffs ?? [] },
       }));
 
       const client = new TaskSSEClient({
@@ -435,10 +733,29 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
           const knownNode = (get().nodesByTask[event.taskId] ?? []).some((node) => node.id === event.nodeId);
           const needsDetailRefresh =
             (event.type === 'node.started' && !knownNode) ||
+            event.type === 'node.handoff' ||
             event.type === 'plan.ready' ||
             event.type === 'review.completed';
 
           set((state) => reduceTaskEvent(state, event));
+          syncHostBadge(get().tasks);
+
+          const current = get();
+          const notifPayload = evaluateTaskNotification(event, {
+            task: current.tasks.find((item) => item.id === event.taskId),
+            activeTaskId: current.activeTaskId,
+            isPageHidden: typeof document !== 'undefined' ? document.visibilityState === 'hidden' : false,
+            notificationsEnabled: current.notificationsEnabled,
+            recentKeys: notificationDedupe,
+          });
+          if (notifPayload !== null) {
+            void getHostBridge().notify({
+              ...notifPayload,
+              onClick: () => {
+                void get().selectTask(event.taskId);
+              },
+            });
+          }
 
           if (needsDetailRefresh && detailRefreshTimer === null) {
             detailRefreshTimer = window.setTimeout(() => {
@@ -450,6 +767,10 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
                     nodesByTask: {
                       ...state.nodesByTask,
                       [event.taskId]: freshDetail.nodes,
+                    },
+                    handoffsByTask: {
+                      ...state.handoffsByTask,
+                      [event.taskId]: freshDetail.handoffs ?? [],
                     },
                   }));
                 })
@@ -471,8 +792,20 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
   createTask: async (req) => {
     set({ creatingTask: true, errorBanner: null });
     try {
-      const { task } = await api.createTask(req);
-      set((state) => ({ tasks: [...state.tasks, task] }));
+      const { task, project } = await api.createTask(req);
+      set((state) => {
+        const projects =
+          project === undefined
+            ? state.projects
+            : state.projects.some((p) => p.id === project.id)
+              ? state.projects.map((p) => (p.id === project.id ? project : p))
+              : [project, ...state.projects];
+        const collapsedProjectIds =
+          project !== undefined
+            ? state.collapsedProjectIds.filter((id) => id !== project.id)
+            : state.collapsedProjectIds;
+        return { tasks: [...state.tasks, task], projects, collapsedProjectIds };
+      });
       await get().selectTask(task.id);
       return true;
     } catch (error) {
@@ -480,6 +813,154 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
       return false;
     } finally {
       set({ creatingTask: false });
+    }
+  },
+
+  addProjectViaPicker: async () => {
+    set({ creatingProject: true, errorBanner: null });
+    try {
+      const pick = await api.pickDirectory();
+      if (pick.canceled || pick.path === null) return null;
+      return await get().createProject({ rootPath: pick.path });
+    } catch (error) {
+      set({ errorBanner: toErrorMessage(error) });
+      return null;
+    } finally {
+      set({ creatingProject: false });
+    }
+  },
+
+  createProject: async (req) => {
+    set({ creatingProject: true, errorBanner: null });
+    try {
+      const { project } = await api.createProject(req);
+      set((state) => ({
+        projects: state.projects.some((p) => p.id === project.id)
+          ? state.projects.map((p) => (p.id === project.id ? project : p))
+          : [project, ...state.projects],
+        collapsedProjectIds: state.collapsedProjectIds.filter((id) => id !== project.id),
+      }));
+      return project;
+    } catch (error) {
+      set({ errorBanner: toErrorMessage(error) });
+      return null;
+    } finally {
+      set({ creatingProject: false });
+    }
+  },
+
+  updateProject: async (projectId, req) => {
+    set({ errorBanner: null });
+    try {
+      const { project } = await api.updateProject(projectId, req);
+      set((state) => ({
+        projects: state.projects.map((p) => (p.id === projectId ? project : p)),
+      }));
+      return true;
+    } catch (error) {
+      set({ errorBanner: toErrorMessage(error) });
+      return false;
+    }
+  },
+
+  toggleProjectPinned: async (projectId) => {
+    const existing = get().projects.find((p) => p.id === projectId);
+    if (existing === undefined) return false;
+    return get().updateProject(projectId, { pinned: !existing.pinned });
+  },
+
+  deleteProject: async (projectId, cleanupWorktrees = true) => {
+    set({ errorBanner: null });
+    try {
+      await api.deleteProject(projectId, cleanupWorktrees);
+      const removedTaskIds = new Set(
+        get()
+          .tasks.filter((t) => t.projectId === projectId)
+          .map((t) => t.id),
+      );
+      const activeRemoved =
+        get().activeTaskId !== null && removedTaskIds.has(get().activeTaskId!);
+      if (activeRemoved) {
+        activeSse?.close();
+        activeSse = null;
+      }
+
+      set((state) => {
+        const nodesByTask = { ...state.nodesByTask };
+        const eventsByTask = { ...state.eventsByTask };
+        const diffByTask = { ...state.diffByTask };
+        const handoffsByTask = { ...state.handoffsByTask };
+        const openChatNodeIdsByTask = { ...state.openChatNodeIdsByTask };
+        const diffUnseenByTask = { ...state.diffUnseenByTask };
+        for (const id of removedTaskIds) {
+          delete nodesByTask[id];
+          delete eventsByTask[id];
+          delete diffByTask[id];
+          delete handoffsByTask[id];
+          delete openChatNodeIdsByTask[id];
+          delete diffUnseenByTask[id];
+        }
+
+        return {
+          projects: state.projects.filter((p) => p.id !== projectId),
+          tasks: state.tasks.filter((t) => t.projectId !== projectId),
+          collapsedProjectIds: state.collapsedProjectIds.filter((id) => id !== projectId),
+          projectSettingsModalId:
+            state.projectSettingsModalId === projectId ? null : state.projectSettingsModalId,
+          nodesByTask,
+          eventsByTask,
+          diffByTask,
+          handoffsByTask,
+          openChatNodeIdsByTask,
+          diffUnseenByTask,
+          activeTaskId: activeRemoved ? null : state.activeTaskId,
+          maximizedChatNodeId: activeRemoved ? null : state.maximizedChatNodeId,
+          sseStatus: activeRemoved ? 'disconnected' : state.sseStatus,
+        };
+      });
+      return true;
+    } catch (error) {
+      set({ errorBanner: toErrorMessage(error) });
+      return false;
+    }
+  },
+
+  toggleProjectCollapsed: (projectId) => {
+    set((state) => {
+      const exists = state.collapsedProjectIds.includes(projectId);
+      const collapsedProjectIds = exists
+        ? state.collapsedProjectIds.filter((id) => id !== projectId)
+        : [...state.collapsedProjectIds, projectId];
+      persistFromState({ ...state, collapsedProjectIds });
+      return { collapsedProjectIds };
+    });
+  },
+
+  openProjectSettings: (projectId) => {
+    set({ projectSettingsModalId: projectId, errorBanner: null });
+  },
+
+  closeProjectSettings: () => {
+    set({ projectSettingsModalId: null });
+  },
+
+  openNewTaskModalForProject: (projectId) => {
+    set({ newTaskModalOpen: true, newTaskModalProjectId: projectId, errorBanner: null });
+  },
+
+  renameTask: async (taskId, title) => {
+    const trimmed = title.trim();
+    if (trimmed.length === 0) return false;
+    set({ errorBanner: null });
+    try {
+      const { task } = await api.updateTaskConfig(taskId, { title: trimmed });
+      set((state) => ({
+        tasks: state.tasks.map((item) => (item.id === taskId ? task : item)),
+      }));
+      return true;
+    } catch (error) {
+      set({ errorBanner: toErrorMessage(error) });
+      return false;
     }
   },
 
@@ -704,6 +1185,98 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
     set({ teamConfigModalOpen: false, errorBanner: null });
   },
 
+  openHandoffModal: (nodeId) => {
+    set({ handoffModalNodeId: nodeId, errorBanner: null });
+  },
+
+  closeHandoffModal: () => {
+    set({ handoffModalNodeId: null });
+  },
+
+  handoffNode: async (nodeId, req) => {
+    const taskId = get().activeTaskId;
+    if (taskId === null) return false;
+
+    set({ handoffBusy: true, errorBanner: null });
+    try {
+      const res = await api.handoffTaskNode(taskId, nodeId, req);
+      set((state) => {
+        const existingHandoffs = state.handoffsByTask[taskId] ?? [];
+        const existingNodes = state.nodesByTask[taskId] ?? [];
+        const nextNodes =
+          res.newNode !== undefined ? upsertNode(existingNodes, res.newNode) : existingNodes;
+        return {
+          tasks: state.tasks.map((item) => (item.id === taskId ? res.task : item)),
+          nodesByTask: { ...state.nodesByTask, [taskId]: nextNodes },
+          handoffsByTask: { ...state.handoffsByTask, [taskId]: [...existingHandoffs, res.handoff] },
+          handoffModalNodeId: req.mode === 'takeover' ? null : state.handoffModalNodeId,
+        };
+      });
+      return true;
+    } catch (error) {
+      set({ errorBanner: toErrorMessage(error) });
+      return false;
+    } finally {
+      set({ handoffBusy: false });
+    }
+  },
+
+  openReportModal: () => {
+    set({ reportModalOpen: true, errorBanner: null });
+  },
+
+  closeReportModal: () => {
+    set({ reportModalOpen: false });
+  },
+
+  generateReport: async (enhanceWithAi = true) => {
+    const taskId = get().activeTaskId;
+    if (taskId === null) return false;
+
+    set({ generatingReport: true, errorBanner: null });
+    try {
+      const res = await api.generateTaskReport(taskId, { enhanceWithAi, force: true });
+      set((state) => ({
+        tasks: state.tasks.map((item) =>
+          item.id === taskId ? { ...item, reportPath: res.reportPath } : item,
+        ),
+      }));
+      return true;
+    } catch (error) {
+      set({ errorBanner: toErrorMessage(error) });
+      return false;
+    } finally {
+      set({ generatingReport: false });
+    }
+  },
+
+  landActiveTask: async (req) => {
+    const taskId = get().activeTaskId;
+    if (taskId === null) return null;
+
+    set({ landingBusy: true, errorBanner: null });
+    try {
+      const res = await api.landTask(taskId, req);
+      set((state) => ({
+        tasks: state.tasks.map((item) => (item.id === taskId ? res.task : item)),
+        lastLandResult: res,
+      }));
+      if (req.action === 'discard') {
+        await get().refreshDiff();
+      }
+      return res;
+    } catch (error) {
+      set({ errorBanner: toErrorMessage(error) });
+      return null;
+    } finally {
+      set({ landingBusy: false });
+    }
+  },
+
+  clearLastLandResult: () => {
+    set({ lastLandResult: null });
+  },
+
   updateTaskConfig: async (req) => {
     const taskId = get().activeTaskId;
     if (taskId === null) return false;
@@ -783,16 +1356,21 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
         delete eventsByTask[taskId];
         const diffByTask = { ...state.diffByTask };
         delete diffByTask[taskId];
+        const handoffsByTask = { ...state.handoffsByTask };
+        delete handoffsByTask[taskId];
         const openChatNodeIdsByTask = { ...state.openChatNodeIdsByTask };
         delete openChatNodeIdsByTask[taskId];
         const diffUnseenByTask = { ...state.diffUnseenByTask };
         delete diffUnseenByTask[taskId];
 
+        const nextTasks = state.tasks.filter((task) => task.id !== taskId);
+        syncHostBadge(nextTasks);
         return {
-          tasks: state.tasks.filter((task) => task.id !== taskId),
+          tasks: nextTasks,
           nodesByTask,
           eventsByTask,
           diffByTask,
+          handoffsByTask,
           openChatNodeIdsByTask,
           diffUnseenByTask,
           activeTaskId: state.activeTaskId === taskId ? null : state.activeTaskId,
@@ -810,19 +1388,103 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
   },
 
   openNewTaskModal: () => {
-    set({ newTaskModalOpen: true, errorBanner: null });
+    set({ newTaskModalOpen: true, newTaskModalProjectId: null, errorBanner: null });
   },
 
   closeNewTaskModal: () => {
-    set({ newTaskModalOpen: false, errorBanner: null });
+    set({ newTaskModalOpen: false, newTaskModalProjectId: null, errorBanner: null });
+  },
+
+  refreshExternalApps: async () => {
+    try {
+      const res = await api.fetchExternalApps();
+      set({ externalApps: res.apps });
+    } catch {
+      // 探测失败保留现有列表，不打断交互。
+    }
+  },
+
+  openExternal: async (targetPath, appId) => {
+    const state = get();
+    const resolvedApp: ExternalAppId =
+      appId ??
+      state.preferredExternalApp ??
+      state.externalApps.find((item) => item.available && item.kind === 'editor')?.id ??
+      state.externalApps.find((item) => item.available)?.id ??
+      'finder';
+
+    if (appId !== undefined && appId !== state.preferredExternalApp) {
+      const nextState = { ...state, preferredExternalApp: appId };
+      set({ preferredExternalApp: appId });
+      persistFromState(nextState);
+    }
+
+    try {
+      await api.openExternalPath({ path: targetPath, appId: resolvedApp });
+      return true;
+    } catch (error) {
+      set({ errorBanner: toErrorMessage(error) });
+      return false;
+    }
+  },
+
+  toggleNotifications: async () => {
+    const state = get();
+    const nextEnabled = !state.notificationsEnabled;
+    let nextPermission = state.notificationPermission;
+    if (nextEnabled) {
+      const bridge = getHostBridge();
+      nextPermission = bridge.getNotificationPermission();
+      if (nextPermission === 'default') {
+        nextPermission = await bridge.requestNotificationPermission();
+      }
+    }
+    const nextState: CrewDataState = {
+      ...state,
+      notificationsEnabled: nextEnabled,
+      notificationPermission: nextPermission,
+    };
+    set({ notificationsEnabled: nextEnabled, notificationPermission: nextPermission });
+    persistFromState(nextState);
+  },
+
+  requestNotificationPermission: async () => {
+    const perm = await getHostBridge().requestNotificationPermission();
+    set({ notificationPermission: perm });
+    return perm;
+  },
+
+  openCommandPalette: () => {
+    set({ commandPaletteOpen: true });
+  },
+
+  closeCommandPalette: () => {
+    set({ commandPaletteOpen: false });
+  },
+
+  toggleCommandPalette: () => {
+    set((state) => ({ commandPaletteOpen: !state.commandPaletteOpen }));
+  },
+
+  setSidebarQuery: (query) => {
+    set({ sidebarQuery: query });
+  },
+
+  setSidebarStatusFilter: (filter) => {
+    set({ sidebarStatusFilter: filter });
   },
 
   dispose: () => {
     activeSse?.close();
     activeSse = null;
+    globalSse?.close();
+    globalSse = null;
     if (detailRefreshTimer !== null) {
       window.clearTimeout(detailRefreshTimer);
       detailRefreshTimer = null;
+    }
+    if (typeof window !== 'undefined') {
+      getHostBridge().setBadgeCount(0);
     }
     set({ sseStatus: 'disconnected' });
   },

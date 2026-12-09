@@ -1,9 +1,13 @@
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+
 import {
   EngineModelOptionSchema,
   EngineProfileSchema,
   EngineStatusSchema,
   HandoffBundleSchema,
   NormalizedEventSchema,
+  ProjectSchema,
   TaskNodeSchema,
   TaskSchema,
   parseOrThrow,
@@ -11,6 +15,7 @@ import {
   type EngineStatus,
   type HandoffBundle,
   type NormalizedEvent,
+  type Project,
   type Task,
   type TaskNode,
 } from '@crewdesk/shared';
@@ -24,6 +29,7 @@ import type { CrewDatabase } from './database.js';
 type SqlOutputValue = null | number | bigint | string | NodeJS.NonSharedUint8Array;
 type SqlInputValue = null | number | bigint | string | NodeJS.ArrayBufferView;
 
+type ProjectPatch = Partial<Omit<Project, 'id' | 'rootPath'>>;
 type TaskPatch = Partial<Omit<Task, 'id'>>;
 type NodePatch = Partial<Omit<TaskNode, 'id'>>;
 type NormalizedEventInput = Omit<NormalizedEvent, 'seq' | 'timestamp'> & { timestamp?: number };
@@ -87,11 +93,34 @@ function mapEngine(row: Record<string, SqlOutputValue>): EngineProfile {
   );
 }
 
+function mapProject(row: Record<string, SqlOutputValue>): Project {
+  return parseOrThrow(
+    ProjectSchema,
+    {
+      id: str(row.id),
+      name: str(row.name),
+      rootPath: str(row.root_path),
+      isGitRepo: bool(row.is_git_repo),
+      pinned: bool(row.pinned),
+      worktreeHooks:
+        row.worktree_hooks_json === null || row.worktree_hooks_json === undefined
+          ? null
+          : parseJson(row.worktree_hooks_json),
+      createdAt: num(row.created_at),
+      updatedAt: num(row.updated_at),
+    },
+    'Project',
+  );
+}
+
 function mapTask(row: Record<string, SqlOutputValue>): Task {
   return parseOrThrow(
     TaskSchema,
     {
       id: str(row.id),
+      ...(row.project_id === null || row.project_id === undefined
+        ? {}
+        : { projectId: String(row.project_id) }),
       title: str(row.title),
       targetDir: str(row.target_dir),
       isGitRepo: bool(row.is_git_repo),
@@ -106,6 +135,9 @@ function mapTask(row: Record<string, SqlOutputValue>): Task {
       multiAgentConfig: row.config_json === null || row.config_json === undefined ? null : parseJson(row.config_json),
       reviewResult: row.review_json === null || row.review_json === undefined ? null : parseJson(row.review_json),
       reportPath: nullableStr(row.report_path),
+      ...(row.fallback_chain_json === null || row.fallback_chain_json === undefined
+        ? {}
+        : { fallbackChain: parseJson(row.fallback_chain_json) }),
       createdAt: num(row.created_at),
       updatedAt: num(row.updated_at),
     },
@@ -176,6 +208,10 @@ function taskPatchToAssignments(patch: TaskPatch): { assignments: string[]; para
   const assignments: string[] = [];
   const params: SqlInputValue[] = [];
 
+  if (patch.projectId !== undefined) {
+    assignments.push('project_id = ?');
+    params.push(patch.projectId);
+  }
   if (patch.title !== undefined) {
     assignments.push('title = ?');
     params.push(patch.title);
@@ -227,6 +263,10 @@ function taskPatchToAssignments(patch: TaskPatch): { assignments: string[]; para
   if (patch.reviewResult !== undefined) {
     assignments.push('review_json = ?');
     params.push(patch.reviewResult === null ? null : JSON.stringify(patch.reviewResult));
+  }
+  if (patch.fallbackChain !== undefined) {
+    assignments.push('fallback_chain_json = ?');
+    params.push(JSON.stringify(patch.fallbackChain));
   }
   if (patch.reportPath !== undefined) {
     assignments.push('report_path = ?');
@@ -387,6 +427,130 @@ export class CrewRepositories {
   }
 
   // ------------------------------------------------------------------
+  // Projects
+  // ------------------------------------------------------------------
+
+  listProjects(): Project[] {
+    const rows = this.db.raw
+      .prepare('SELECT * FROM projects ORDER BY pinned DESC, updated_at DESC')
+      .all();
+    return rows.map((row) => mapProject(row));
+  }
+
+  getProject(id: string): Project | undefined {
+    const row = this.db.raw.prepare('SELECT * FROM projects WHERE id = ?').get(id);
+    return row === undefined ? undefined : mapProject(row);
+  }
+
+  getProjectByRootPath(rootPath: string): Project | undefined {
+    const normalized = path.resolve(rootPath);
+    const row = this.db.raw.prepare('SELECT * FROM projects WHERE root_path = ?').get(normalized);
+    return row === undefined ? undefined : mapProject(row);
+  }
+
+  createProject(project: Project): Project {
+    const validated = parseOrThrow(ProjectSchema, project, 'Project');
+    this.db.raw
+      .prepare(
+        `INSERT INTO projects (
+          id, name, root_path, is_git_repo, pinned, worktree_hooks_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        validated.id,
+        validated.name,
+        path.resolve(validated.rootPath),
+        validated.isGitRepo ? 1 : 0,
+        validated.pinned ? 1 : 0,
+        validated.worktreeHooks === null ? null : JSON.stringify(validated.worktreeHooks),
+        validated.createdAt,
+        validated.updatedAt,
+      );
+    return validated;
+  }
+
+  /** 按归一化路径幂等获取或创建项目，保证同一磁盘目录在侧栏唯一。 */
+  ensureProject(input: { rootPath: string; isGitRepo: boolean; name?: string }): Project {
+    const normalized = path.resolve(input.rootPath);
+    const existing = this.getProjectByRootPath(normalized);
+    const now = Date.now();
+    if (existing !== undefined) {
+      if (existing.isGitRepo !== input.isGitRepo) {
+        return this.updateProject(existing.id, { isGitRepo: input.isGitRepo, updatedAt: now }) ?? existing;
+      }
+      return existing;
+    }
+
+    const fallbackName = path.basename(normalized) || normalized;
+    return this.createProject({
+      id: randomUUID(),
+      name: input.name?.trim() || fallbackName,
+      rootPath: normalized,
+      isGitRepo: input.isGitRepo,
+      pinned: false,
+      worktreeHooks: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
+
+  updateProject(id: string, patch: ProjectPatch): Project | undefined {
+    const validated = parseOrThrow(
+      ProjectSchema.omit({ id: true, rootPath: true }).partial(),
+      patch,
+      'ProjectPatch',
+    );
+    const assignments: string[] = [];
+    const params: SqlInputValue[] = [];
+
+    if (validated.name !== undefined) {
+      assignments.push('name = ?');
+      params.push(validated.name);
+    }
+    if (validated.isGitRepo !== undefined) {
+      assignments.push('is_git_repo = ?');
+      params.push(validated.isGitRepo ? 1 : 0);
+    }
+    if (validated.pinned !== undefined) {
+      assignments.push('pinned = ?');
+      params.push(validated.pinned ? 1 : 0);
+    }
+    if (validated.worktreeHooks !== undefined) {
+      assignments.push('worktree_hooks_json = ?');
+      params.push(validated.worktreeHooks === null ? null : JSON.stringify(validated.worktreeHooks));
+    }
+    if (validated.createdAt !== undefined) {
+      assignments.push('created_at = ?');
+      params.push(validated.createdAt);
+    }
+    if (validated.updatedAt !== undefined) {
+      assignments.push('updated_at = ?');
+      params.push(validated.updatedAt);
+    }
+
+    if (assignments.length === 0) return this.getProject(id);
+    const result = this.db.raw
+      .prepare(`UPDATE projects SET ${assignments.join(', ')} WHERE id = ?`)
+      .run(...params, id);
+    if (Number(result.changes) === 0) return undefined;
+    return this.getProject(id);
+  }
+
+  deleteProject(id: string): void {
+    this.db.transaction(() => {
+      this.db.raw.prepare('DELETE FROM tasks WHERE project_id = ?').run(id);
+      this.db.raw.prepare('DELETE FROM projects WHERE id = ?').run(id);
+    });
+  }
+
+  listTasksByProject(projectId: string): Task[] {
+    const rows = this.db.raw
+      .prepare('SELECT * FROM tasks WHERE project_id = ? ORDER BY updated_at DESC')
+      .all(projectId);
+    return rows.map((row) => mapTask(row));
+  }
+
+  // ------------------------------------------------------------------
   // Tasks
   // ------------------------------------------------------------------
 
@@ -405,13 +569,14 @@ export class CrewRepositories {
     this.db.raw
       .prepare(
         `INSERT INTO tasks (
-          id, title, target_dir, is_git_repo, worktree_path, branch_name,
+          id, project_id, title, target_dir, is_git_repo, worktree_path, branch_name,
           orchestration_mode, auto_approve_plan, default_engine_id, default_model,
-          status, plan_json, config_json, review_json, report_path, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          status, plan_json, config_json, fallback_chain_json, review_json, report_path, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         validated.id,
+        validated.projectId ?? null,
         validated.title,
         validated.targetDir,
         validated.isGitRepo ? 1 : 0,
@@ -424,6 +589,7 @@ export class CrewRepositories {
         validated.status,
         validated.plan === null ? null : JSON.stringify(validated.plan),
         validated.multiAgentConfig === null ? null : JSON.stringify(validated.multiAgentConfig),
+        validated.fallbackChain === undefined ? null : JSON.stringify(validated.fallbackChain),
         validated.reviewResult === null ? null : JSON.stringify(validated.reviewResult),
         validated.reportPath,
         validated.createdAt,
@@ -610,6 +776,13 @@ export class CrewRepositories {
     const rows = this.db.raw
       .prepare('SELECT * FROM handoffs WHERE task_id = ? ORDER BY created_at ASC')
       .all(taskId);
+    return rows.map((row) => mapHandoff(row));
+  }
+
+  listHandoffsByNode(taskId: string, nodeId: string): HandoffBundle[] {
+    const rows = this.db.raw
+      .prepare('SELECT * FROM handoffs WHERE task_id = ? AND node_id = ? ORDER BY created_at ASC')
+      .all(taskId, nodeId);
     return rows.map((row) => mapHandoff(row));
   }
 }

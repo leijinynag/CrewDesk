@@ -2,7 +2,9 @@ import { execFile, type ChildProcessWithoutNullStreams } from 'node:child_proces
 import fs from 'node:fs';
 import path from 'node:path';
 
-import type { AdapterType, NormalizedEvent } from '@crewdesk/shared';
+import type { AdapterType, NormalizedEvent, QuotaReasonCategory } from '@crewdesk/shared';
+
+import { detectQuotaSignal } from './quotaDetector.js';
 
 /**
  * 归一化事件草稿。
@@ -36,6 +38,8 @@ export interface AgentRunOptions {
   jsonSchemaPath?: string;
   /** 执行模式：plan 只产出计划，edit 直接修改工作区。 */
   executionMode?: 'plan' | 'edit';
+  /** 心跳超时阈值（毫秒）；未提供时回退环境变量 / 默认 5 分钟，<=0 关闭看门狗。 */
+  heartbeatTimeoutMs?: number;
   signal: AbortSignal;
   onEvent: (event: NormalizedEventDraft) => void;
 }
@@ -48,6 +52,10 @@ export interface AgentRunResult {
   aborted: boolean;
   quotaExceeded: boolean;
   errorMessage?: string;
+  /** 命中限流 / 认证失效 / 心跳超时时透传给编排层的结构化分类。 */
+  quotaCategory?: QuotaReasonCategory;
+  /** 面向用户的限流原因摘要，供节点气泡与 Handoff 快照复用。 */
+  quotaReason?: string;
 }
 
 /** 本机 CLI 可用性探测结果。 */
@@ -80,27 +88,48 @@ export class AbortError extends Error {
   }
 }
 
-const QUOTA_PATTERNS = [
-  'rate_limit',
-  'rate limit',
-  'insufficient_quota',
-  'resource_exhausted',
-  'quota exceeded',
-  'usage_limit',
-  'too many requests',
-];
-
 /**
  * 限流关键字探测（大小写不敏感）。
  *
  * 为什么不能用裸 `.includes('429')`：
  * - UUID（如 `...-4290-...`）、时间戳或编译器输出常包含连写的 `429` 子串，
  *   会误触发限流暂停；改为词边界 `/\b429\b/` 即可精确匹配 HTTP 429 而不误伤 UUID/端口号。
+ *
+ * 实现委托给 `detectQuotaSignal`，同时覆盖 401 / 认证失效类信号，保持单测与旧导入方兼容。
  */
 export function isQuotaErrorText(text: string): boolean {
-  if (/\b429\b/.test(text)) return true;
-  const lower = text.toLowerCase();
-  return QUOTA_PATTERNS.some((pattern) => lower.includes(pattern));
+  return detectQuotaSignal(text) !== null;
+}
+
+/**
+ * 创建与外部 AbortSignal 联动的内部 AbortController。
+ *
+ * 为什么不直接复用外部 signal：
+ * - 内部 `QuotaWatchdog` 触发限流冻结时需要 abort `ProcessManager` 持有的 signal；
+ * - 若直接 abort 外部 signal，会把“限流主动终止”误传成“用户人工停止”，污染上层状态；
+ * - 因此这里只做单向透传：外部取消会联动内部，而内部冻结绝不回写外部 signal。
+ */
+export function createLinkedAbortController(externalSignal: AbortSignal): {
+  controller: AbortController;
+  dispose: () => void;
+} {
+  const controller = new AbortController();
+  const onAbort = (): void => {
+    controller.abort();
+  };
+
+  if (externalSignal.aborted) {
+    controller.abort();
+  } else {
+    externalSignal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  return {
+    controller,
+    dispose: () => {
+      externalSignal.removeEventListener('abort', onAbort);
+    },
+  };
 }
 
 /** 解析 JSONL 单行；失败返回 undefined，由适配器安全跳过或降级。 */

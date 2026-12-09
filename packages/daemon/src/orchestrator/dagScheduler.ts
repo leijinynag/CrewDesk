@@ -212,8 +212,14 @@ function buildConflictResolutionPrompt(conflictedFiles: string[]): string {
  */
 export class DagScheduler {
   private readonly activeControllers = new Map<string, Set<AbortController>>();
+  private onQuotaPaused: ((taskId: string, node: TaskNode, reason: string) => void) | undefined;
 
   constructor(private readonly deps: DagSchedulerDeps) {}
+
+  /** 由 MultiAgentOrchestrator 注入：Worker 限流暂停后触发自动备选链调度。 */
+  setOnQuotaPaused(handler: (taskId: string, node: TaskNode, reason: string) => void): void {
+    this.onQuotaPaused = handler;
+  }
 
   isRunning(taskId: string): boolean {
     return (this.activeControllers.get(taskId)?.size ?? 0) > 0;
@@ -403,7 +409,13 @@ export class DagScheduler {
 
       let cwd = task.worktreePath ?? task.targetDir;
       if (useSubWorktrees) {
-        handle = await createWorkerSubWorktree(task, subtask.id);
+        const project =
+          task.projectId !== undefined && task.projectId !== null
+            ? repos.getProject(task.projectId)
+            : repos.getProjectByRootPath(task.targetDir);
+        handle = await createWorkerSubWorktree(task, subtask.id, {
+          dbHooks: project?.worktreeHooks,
+        });
         cwd = handle.worktreePath;
       }
 
@@ -506,21 +518,37 @@ export class DagScheduler {
       }
 
       if (result.quotaExceeded) {
-        repos.updateNode(node.id, { status: 'paused_quota', endedAt });
+        const bubble = result.quotaReason ?? '检测到限流，需要切换引擎或稍后重试';
+        repos.updateNode(node.id, { status: 'paused_quota', endedAt, bubble });
         if (!quotaEventEmitted.value) {
           eventBus.publish({
             taskId: task.id,
             nodeId: node.id,
             agentId: engine.id,
             type: 'node.quota_exceeded',
-            summary: '检测到限流，需要切换引擎或稍后重试',
-            payload: { message: result.errorMessage },
+            summary: bubble,
+            payload: {
+              category: result.quotaCategory,
+              reason: result.quotaReason,
+              message: result.errorMessage,
+            },
           });
         }
+        if (result.quotaCategory === 'rate_limit' && repos.getEngine(engine.id) !== undefined) {
+          repos.updateEngineProbe(engine.id, 'rate_limited');
+        }
+
+        const pausedNode = repos.getNode(node.id) ?? node;
+        this.onQuotaPaused?.(task.id, pausedNode, bubble);
         return { subtask, summary: null, delta: null, aborted: false, quotaExceeded: true, failed: false };
       }
 
       if (result.exitCode === 0) {
+        const engineProfile = repos.getEngine(engine.id);
+        if (engineProfile !== undefined && engineProfile.status === 'rate_limited') {
+          repos.updateEngineProbe(engine.id, 'available');
+        }
+
         repos.updateNode(node.id, { status: 'done', sessionId: result.sessionId ?? null, endedAt });
         eventBus.publish({
           taskId: task.id,
@@ -710,6 +738,11 @@ export class DagScheduler {
 
     const success = !result.quotaExceeded && result.exitCode === 0 && remaining.length === 0;
     if (success) {
+      const engineProfile = repos.getEngine(bossEngine.id);
+      if (engineProfile !== undefined && engineProfile.status === 'rate_limited') {
+        repos.updateEngineProbe(bossEngine.id, 'available');
+      }
+
       repos.updateNode(node.id, { status: 'done', sessionId: result.sessionId ?? null, endedAt, bubble: '冲突已消解' });
       eventBus.publish({
         taskId: task.id,
@@ -722,16 +755,29 @@ export class DagScheduler {
       return { ok: true, remaining: [], aborted: false };
     }
 
-    repos.updateNode(node.id, { status: 'failed', endedAt, bubble: '冲突消解未完成' });
-    if (!quotaEventEmitted.value && result.quotaExceeded) {
-      eventBus.publish({
-        taskId: task.id,
-        nodeId,
-        agentId: bossEngine.id,
-        type: 'node.quota_exceeded',
-        summary: '检测到限流，需要切换引擎或稍后重试',
-        payload: { message: result.errorMessage },
-      });
+    const bubble = result.quotaExceeded
+      ? (result.quotaReason ?? '检测到限流，需要切换引擎或稍后重试')
+      : '冲突消解未完成';
+    repos.updateNode(node.id, { status: 'failed', endedAt, bubble });
+
+    if (result.quotaExceeded) {
+      if (!quotaEventEmitted.value) {
+        eventBus.publish({
+          taskId: task.id,
+          nodeId,
+          agentId: bossEngine.id,
+          type: 'node.quota_exceeded',
+          summary: bubble,
+          payload: {
+            category: result.quotaCategory,
+            reason: result.quotaReason,
+            message: result.errorMessage,
+          },
+        });
+      }
+      if (result.quotaCategory === 'rate_limit' && repos.getEngine(bossEngine.id) !== undefined) {
+        repos.updateEngineProbe(bossEngine.id, 'rate_limited');
+      }
     } else {
       eventBus.publish({
         taskId: task.id,

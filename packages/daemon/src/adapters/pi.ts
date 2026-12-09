@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 
 import {
@@ -7,9 +8,9 @@ import {
   asRecord,
   asString,
   awaitChildExit,
+  createLinkedAbortController,
   extractToolParamSummary,
   formatToolCallSummary,
-  isQuotaErrorText,
   normalizeModelFlag,
   probeBinary,
   safeJsonParse,
@@ -21,6 +22,7 @@ import {
   type ProbeResult,
 } from './base.js';
 import type { ProcessManager } from './processManager.js';
+import { detectQuotaSignal, QuotaWatchdog } from './quotaDetector.js';
 import { SSEReducer } from './sseReducer.js';
 
 export interface PiParseResult {
@@ -162,9 +164,17 @@ export function parsePiRpcLine(rawLine: string, ctx: AdapterParseContext): PiPar
     case 'response': {
       if (record.success !== false) return { events: [] };
       const rpcError = firstString(record, ['error', 'message', 'detail']) ?? 'Pi RPC 请求失败';
-      if (isQuotaErrorText(rpcError)) {
+      const signal = detectQuotaSignal(rpcError);
+      if (signal !== null) {
         return {
-          events: [makeEvent(ctx, 'node.quota_exceeded', '检测到限流，需要切换引擎或稍后重试', { message: rpcError })],
+          events: [
+            makeEvent(ctx, 'node.quota_exceeded', '检测到限流，需要切换引擎或稍后重试', {
+              message: rpcError,
+              category: signal.category,
+              reason: signal.reason,
+              matchedPattern: signal.matchedPattern,
+            }),
+          ],
           rpcError,
           quotaExceeded: true,
         };
@@ -298,12 +308,48 @@ export class PiAdapter implements AgentAdapter {
     };
 
     const reducer = new SSEReducer(options.onEvent);
+    const linked = createLinkedAbortController(options.signal);
+    let childRef: ChildProcessWithoutNullStreams | null = null;
     let finalText = '';
     let finished = false;
     let quotaExceeded = false;
     let errorMessage: string | undefined;
     let stderr = '';
     let stdoutBuffer = '';
+    let quotaEventPushed = false;
+
+    const watchdog = new QuotaWatchdog({
+      heartbeatTimeoutMs: options.heartbeatTimeoutMs,
+      onTriggered: (signal) => {
+        quotaExceeded = true;
+        errorMessage = errorMessage ?? signal.rawText;
+        if (!quotaEventPushed) {
+          quotaEventPushed = true;
+          reducer.push({
+            taskId: options.taskId,
+            nodeId: options.nodeId,
+            agentId: options.agentId,
+            type: 'node.quota_exceeded',
+            summary: '检测到限流，需要切换引擎或稍后重试',
+            payload: {
+              category: signal.category,
+              reason: signal.reason,
+              matchedPattern: signal.matchedPattern,
+              message: signal.rawText,
+            },
+          });
+        }
+        // Pi 是长连接 RPC：先优雅关闭 stdin，再 abort 整组进程，避免对端把 EOF 误判为会话结束。
+        if (childRef !== null && !childRef.stdin.destroyed) {
+          try {
+            childRef.stdin.end();
+          } catch {
+            // stdin 可能刚好关闭，忽略竞争窗口。
+          }
+        }
+        linked.controller.abort();
+      },
+    });
 
     const handleLine = (line: string): void => {
       const parsed = parsePiRpcLine(line, ctx);
@@ -312,8 +358,13 @@ export class PiAdapter implements AgentAdapter {
       }
       if (parsed.finalText !== undefined) finalText = parsed.finalText;
       if (parsed.finished === true) finished = true;
-      if (parsed.quotaExceeded === true) quotaExceeded = true;
       if (parsed.rpcError !== undefined) errorMessage = parsed.rpcError;
+      if (parsed.quotaExceeded === true) {
+        quotaExceeded = true;
+        quotaEventPushed = true;
+        const signal = detectQuotaSignal(parsed.rpcError ?? '');
+        if (signal !== null) watchdog.recordSignal(signal);
+      }
     };
 
     try {
@@ -323,11 +374,13 @@ export class PiAdapter implements AgentAdapter {
         command: binaryPath,
         args,
         cwd: options.cwd,
-        signal: options.signal,
+        signal: linked.controller.signal,
       });
+      childRef = child;
 
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', (chunk: string) => {
+        watchdog.touchHeartbeat();
         stdoutBuffer += chunk;
         let newlineIndex = stdoutBuffer.indexOf('\n');
         while (newlineIndex >= 0) {
@@ -346,6 +399,9 @@ export class PiAdapter implements AgentAdapter {
       child.stderr.setEncoding('utf8');
       child.stderr.on('data', (chunk: string) => {
         stderr += chunk;
+        watchdog.inspectText(chunk);
+        // 累计窗口兜底：防止关键字被 chunk 边界切半导致漏检。
+        watchdog.inspectText(stderr.slice(-1024));
       });
       child.stdin.on('error', (error: Error) => {
         if (!options.signal.aborted) errorMessage = errorMessage ?? error.message;
@@ -371,31 +427,43 @@ export class PiAdapter implements AgentAdapter {
         stdoutBuffer = '';
       }
 
-      if (!quotaExceeded && isQuotaErrorText(stderr)) {
-        quotaExceeded = true;
-        reducer.push({
-          taskId: options.taskId,
-          nodeId: options.nodeId,
-          agentId: options.agentId,
-          type: 'node.quota_exceeded',
-          summary: '检测到限流，需要切换引擎或稍后重试',
-          payload: { raw: stderr.trim() },
-        });
-      }
+      // 进程退出后仍做一次 stderr 兜底探测，覆盖进程先于信号输出关闭的边界情况。
+      watchdog.inspectText(stderr);
 
       reducer.flush();
 
-      const aborted = options.signal.aborted || exit.signalCode !== null;
+      // 为什么限流主动终止不能误判为人工停止：
+      // QuotaWatchdog 触发时会 abort 内部 linked signal，由 ProcessManager 发送 SIGTERM，
+      // 因此 exit.signalCode 可能不为 null；若不加 quotaExceeded 守卫，会把它当成用户停止。
+      const aborted = !quotaExceeded && (options.signal.aborted || exit.signalCode !== null);
       const exitCode = exit.exitCode;
       if (exitCode !== 0 && errorMessage === undefined) {
         errorMessage = stderr.trim().length > 0 ? stderr.trim() : `Pi 进程退出码 ${exitCode}`;
       }
 
-      return { finalText, sessionId, exitCode, aborted, quotaExceeded, errorMessage };
+      return {
+        finalText,
+        sessionId,
+        exitCode,
+        aborted,
+        quotaExceeded,
+        errorMessage,
+        quotaCategory: watchdog.getSignal()?.category,
+        quotaReason: watchdog.getSignal()?.reason,
+      };
     } catch (error) {
       reducer.flush();
       if (error instanceof AbortError) {
-        return { finalText, sessionId, exitCode: 0, aborted: true, quotaExceeded, errorMessage: '任务已取消' };
+        return {
+          finalText,
+          sessionId,
+          exitCode: 0,
+          aborted: true,
+          quotaExceeded,
+          errorMessage: '任务已取消',
+          quotaCategory: watchdog.getSignal()?.category,
+          quotaReason: watchdog.getSignal()?.reason,
+        };
       }
       return {
         finalText,
@@ -404,7 +472,12 @@ export class PiAdapter implements AgentAdapter {
         aborted: options.signal.aborted,
         quotaExceeded,
         errorMessage: errorMessage ?? (error instanceof Error ? error.message : String(error)),
+        quotaCategory: watchdog.getSignal()?.category,
+        quotaReason: watchdog.getSignal()?.reason,
       };
+    } finally {
+      watchdog.dispose();
+      linked.dispose();
     }
   }
 

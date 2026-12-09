@@ -25,6 +25,7 @@ export function TeamConfigModal(): ReactElement {
   const [reviewerEngineId, setReviewerEngineId] = useState('');
   const [reviewerModel, setReviewerModel] = useState('');
   const [maxReviewRounds, setMaxReviewRounds] = useState(2);
+  const [fallbackChain, setFallbackChain] = useState<string[]>([]);
   const [autoApprovePlan, setAutoApprovePlan] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
@@ -38,13 +39,20 @@ export function TeamConfigModal(): ReactElement {
     setReviewerEngineId(config.reviewerEngineId);
     setReviewerModel(config.reviewerModel ?? '');
     setMaxReviewRounds(config.maxReviewRounds);
+    setFallbackChain(config.fallbackChain ?? task?.fallbackChain ?? []);
     setAutoApprovePlan(task?.autoApprovePlan ?? false);
-  }, [open, task?.id, task?.multiAgentConfig, task?.autoApprovePlan, engines]);
+  }, [open, task?.id, task?.multiAgentConfig, task?.fallbackChain, task?.autoApprovePlan, engines]);
 
   if (!open || task === undefined) return <></>;
 
   const toggleWorker = (engineId: string): void => {
     setWorkerEngineIds((prev) =>
+      prev.includes(engineId) ? prev.filter((id) => id !== engineId) : [...prev, engineId],
+    );
+  };
+
+  const toggleFallback = (engineId: string): void => {
+    setFallbackChain((prev) =>
       prev.includes(engineId) ? prev.filter((id) => id !== engineId) : [...prev, engineId],
     );
   };
@@ -73,7 +81,9 @@ export function TeamConfigModal(): ReactElement {
         reviewerEngineId,
         reviewerModel: reviewerModel.trim().length > 0 ? reviewerModel.trim() : null,
         maxReviewRounds,
+        fallbackChain,
       },
+      fallbackChain,
       autoApprovePlan,
     };
 
@@ -227,6 +237,43 @@ export function TeamConfigModal(): ReactElement {
               />
               跳过方案审批
             </label>
+          </div>
+
+          {/* 自动备选链：点击按序追加或移除，限流时无人值守依次接管 */}
+          <div>
+            <div className="mb-1.5 flex items-center justify-between">
+              <span className="font-bold">自动备选链（限流自动切换，按点击顺序）</span>
+              {fallbackChain.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => setFallbackChain([])}
+                  className="text-[11px] font-semibold text-[var(--px-muted)] underline"
+                >
+                  清空
+                </button>
+              ) : null}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {engines.map((engine) => {
+                const order = fallbackChain.indexOf(engine.id);
+                const selected = order >= 0;
+                return (
+                  <button
+                    key={engine.id}
+                    type="button"
+                    onClick={() => toggleFallback(engine.id)}
+                    className={`px-btn py-1 text-[11px] ${
+                      selected
+                        ? 'border-[var(--px-maroon)] bg-[#FFF8E6] text-[var(--px-maroon)]'
+                        : 'bg-[var(--px-surface)] text-[var(--px-muted)]'
+                    }`}
+                  >
+                    {selected ? `#${order + 1} ` : '+ '}
+                    {engine.displayName}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           {submitError !== null || errorBanner !== null ? (

@@ -3,6 +3,7 @@ import type { ReactElement } from 'react';
 import type { EngineProfile, NodeRole, TaskNode } from '@crewdesk/shared';
 
 import type { AgentActivity, LiveBubble } from '../../utils/officeActivity';
+import { useCrewStore } from '../../stores/useCrewStore';
 import { ROLE_LABEL } from '../../utils/statusMeta';
 import { AgentSprite } from './AgentSprite';
 import { PetBubble } from './PetBubble';
@@ -37,6 +38,7 @@ export function AgentDesk({
   const adapter = engine?.adapterType ?? 'custom';
   const name = engine?.displayName ?? node?.engineId ?? standbyLabel ?? ROLE_LABEL[role];
   const isStandby = node === null;
+  const isQuota = activity === 'quota' && node !== null;
   const needsAttention = activity === 'awaiting_approval';
 
   const screenBg =
@@ -158,7 +160,25 @@ export function AgentDesk({
           <span className="font-extrabold text-[var(--px-maroon)]">{ROLE_LABEL[role]}</span>
           <span className="max-w-[74px] truncate font-semibold text-[var(--px-ink)]">{name}</span>
           {isOpen ? <span className="h-1.5 w-1.5 rounded-full bg-[var(--px-maroon)]" /> : null}
+          {isQuota ? (
+            <span
+              className="h-2 w-2 rounded-full bg-[var(--px-red)] anim-pulse"
+              title="额度受限"
+            />
+          ) : null}
         </div>
+        {isQuota && node !== null ? (
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              useCrewStore.getState().openHandoffModal(node.id);
+            }}
+            className="mt-1 rounded border border-[var(--px-border)] bg-[var(--px-red)] px-1.5 py-0.5 text-[10px] font-extrabold text-white shadow-[1px_1px_0px_var(--px-border)] hover:brightness-110"
+          >
+            换人接管
+          </button>
+        ) : null}
       </div>
     </div>
   );

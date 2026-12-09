@@ -4,12 +4,19 @@ import {
   ReviewResultSchema,
   type NormalizedEvent,
   type NormalizedEventType,
+  type Project,
   type Task,
   type TaskNode,
 } from '@crewdesk/shared';
 import { describe, expect, it } from 'vitest';
 
-import { loadUiPrefs, reduceTaskEvent, useCrewStore, type CrewDataState } from '../stores/useCrewStore';
+import {
+  groupTasksByProject,
+  loadUiPrefs,
+  reduceTaskEvent,
+  useCrewStore,
+  type CrewDataState,
+} from '../stores/useCrewStore';
 
 const baseTask: Task = {
   id: 'task-1',
@@ -77,17 +84,22 @@ const multiWorkerNode: TaskNode = {
 function makeState(overrides: Partial<CrewDataState> = {}): CrewDataState {
   return {
     engines: [],
+    projects: [],
     tasks: [baseTask],
     activeTaskId: 'task-1',
     nodesByTask: { 'task-1': [baseNode] },
     eventsByTask: {},
     diffByTask: {},
+    handoffsByTask: {},
     sseStatus: 'disconnected',
     probing: false,
+    creatingProject: false,
     creatingTask: false,
     sending: false,
     errorBanner: null,
     newTaskModalOpen: false,
+    newTaskModalProjectId: null,
+    projectSettingsModalId: null,
     openChatNodeIdsByTask: {},
     maximizedChatNodeId: null,
     diffDrawerOpen: false,
@@ -96,10 +108,24 @@ function makeState(overrides: Partial<CrewDataState> = {}): CrewDataState {
     officeHeight: 240,
     officeCollapsed: false,
     sidebarCollapsed: false,
+    collapsedProjectIds: [],
     teamConfigModalOpen: false,
     contextSwitchModal: null,
+    handoffModalNodeId: null,
+    handoffBusy: false,
+    reportModalOpen: false,
+    generatingReport: false,
+    landingBusy: false,
+    lastLandResult: null,
     approvingPlan: false,
     savingConfig: false,
+    externalApps: [],
+    preferredExternalApp: null,
+    notificationsEnabled: true,
+    notificationPermission: 'unsupported',
+    commandPaletteOpen: false,
+    sidebarQuery: '',
+    sidebarStatusFilter: 'all',
     ...overrides,
   };
 }
@@ -292,10 +318,26 @@ describe('reduceTaskEvent', () => {
       officeHeight: 240,
       officeCollapsed: false,
       sidebarCollapsed: false,
+      collapsedProjectIds: [],
+      preferredExternalApp: null,
+      notificationsEnabled: true,
     });
 
     const outOfRange = { getItem: () => JSON.stringify({ officeHeight: 99999 }) };
     expect(loadUiPrefs(outOfRange).officeHeight).toBe(240);
+
+    const savedProjects = {
+      getItem: () =>
+        JSON.stringify({
+          collapsedProjectIds: ['proj-pinned'],
+          preferredExternalApp: 'cursor',
+          notificationsEnabled: false,
+        }),
+    };
+    const loadedSaved = loadUiPrefs(savedProjects);
+    expect(loadedSaved.collapsedProjectIds).toEqual(['proj-pinned']);
+    expect(loadedSaved.preferredExternalApp).toBe('cursor');
+    expect(loadedSaved.notificationsEnabled).toBe(false);
   });
 
   it('有历史时切换模式或引擎弹出 ContextSwitchModal', () => {
@@ -321,5 +363,81 @@ describe('reduceTaskEvent', () => {
 
     useCrewStore.getState().closeContextSwitchModal();
     expect(useCrewStore.getState().contextSwitchModal).toBeNull();
+  });
+
+  it('report.ready 与 task.landed 事件正确更新 reportPath、worktree 与状态，且 Handoff/Report 弹窗开关正常', () => {
+    const s0 = makeState();
+    const s1 = reduceTaskEvent(
+      s0,
+      makeEvent(31, 'report.ready', { reportPath: '/tmp/reports/task-1.html' }),
+    );
+    expect(s1.tasks[0]?.reportPath).toBe('/tmp/reports/task-1.html');
+
+    const s2 = reduceTaskEvent(
+      s1,
+      makeEvent(32, 'task.landed', { action: 'discard' }),
+    );
+    expect(s2.tasks[0]?.worktreePath).toBeNull();
+    expect(s2.tasks[0]?.branchName).toBeNull();
+    expect(s2.tasks[0]?.status).toBe('stopped');
+
+    useCrewStore.getState().openHandoffModal('node-1');
+    expect(useCrewStore.getState().handoffModalNodeId).toBe('node-1');
+    useCrewStore.getState().closeHandoffModal();
+    expect(useCrewStore.getState().handoffModalNodeId).toBeNull();
+
+    useCrewStore.getState().openReportModal();
+    expect(useCrewStore.getState().reportModalOpen).toBe(true);
+    useCrewStore.getState().closeReportModal();
+    expect(useCrewStore.getState().reportModalOpen).toBe(false);
+  });
+
+  it('groupTasksByProject 按置顶与时间分组，且项目折叠与弹窗状态操作正常', () => {
+    const projNormal: Project = {
+      id: 'proj-normal',
+      name: '普通项目',
+      rootPath: '/tmp/normal',
+      isGitRepo: false,
+      pinned: false,
+      worktreeHooks: null,
+      createdAt: 1,
+      updatedAt: 10,
+    };
+    const projPinned: Project = {
+      id: 'proj-pinned',
+      name: '置顶项目',
+      rootPath: '/tmp/pinned',
+      isGitRepo: true,
+      pinned: true,
+      worktreeHooks: null,
+      createdAt: 2,
+      updatedAt: 5,
+    };
+    const taskInNormal: Task = { ...baseTask, id: 't-normal', projectId: 'proj-normal', updatedAt: 100 };
+    const taskInPinned: Task = { ...baseTask, id: 't-pinned', projectId: 'proj-pinned', updatedAt: 200 };
+    const orphanTask: Task = { ...baseTask, id: 't-orphan', targetDir: '/tmp/orphan-dir', updatedAt: 300 };
+
+    const groups = groupTasksByProject([projNormal, projPinned], [taskInNormal, taskInPinned, orphanTask]);
+    expect(groups.map((g) => g.project.id)).toEqual(['proj-pinned', 'proj-normal', 'orphan:/tmp/orphan-dir']);
+    expect(groups[0]?.tasks.map((t) => t.id)).toEqual(['t-pinned']);
+    expect(groups[1]?.tasks.map((t) => t.id)).toEqual(['t-normal']);
+    expect(groups[2]?.tasks.map((t) => t.id)).toEqual(['t-orphan']);
+
+    useCrewStore.setState({ collapsedProjectIds: [] });
+    useCrewStore.getState().toggleProjectCollapsed('proj-pinned');
+    expect(useCrewStore.getState().collapsedProjectIds).toEqual(['proj-pinned']);
+    useCrewStore.getState().toggleProjectCollapsed('proj-pinned');
+    expect(useCrewStore.getState().collapsedProjectIds).toEqual([]);
+
+    useCrewStore.getState().openNewTaskModalForProject('proj-pinned');
+    expect(useCrewStore.getState().newTaskModalOpen).toBe(true);
+    expect(useCrewStore.getState().newTaskModalProjectId).toBe('proj-pinned');
+    useCrewStore.getState().closeNewTaskModal();
+    expect(useCrewStore.getState().newTaskModalProjectId).toBeNull();
+
+    useCrewStore.getState().openProjectSettings('proj-pinned');
+    expect(useCrewStore.getState().projectSettingsModalId).toBe('proj-pinned');
+    useCrewStore.getState().closeProjectSettings();
+    expect(useCrewStore.getState().projectSettingsModalId).toBeNull();
   });
 });

@@ -1,27 +1,57 @@
 import {
   ApprovePlanRequestSchema,
+  CreateProjectRequestSchema,
   CreateTaskRequestSchema,
   DiffSnapshotSchema,
   EngineProfileSchema,
+  ExternalAppInfoSchema,
+  GenerateReportRequestSchema,
+  GenerateReportResponseSchema,
+  HandoffBundleSchema,
+  HandoffNodeRequestSchema,
+  HandoffNodeResponseSchema,
+  LandTaskRequestSchema,
+  LandTaskResponseSchema,
   NormalizedEventSchema,
+  OpenExternalRequestSchema,
+  OpenExternalResponseSchema,
   OrchestrationModeSchema,
   PickDirectoryResponseSchema,
+  ProjectGitInfoSchema,
+  ProjectSchema,
+  PruneWorktreeRequestSchema,
   SendMessageRequestSchema,
   TaskNodeSchema,
   TaskSchema,
   UpdateModeRequestSchema,
+  UpdateProjectRequestSchema,
   UpdateTaskConfigRequestSchema,
   parseOrThrow,
   type ApprovePlanRequest,
+  type CreateProjectRequest,
   type CreateTaskRequest,
   type DiffSnapshot,
   type EngineProfile,
+  type ExternalAppInfo,
+  type GenerateReportRequest,
+  type GenerateReportResponse,
+  type HandoffBundle,
+  type HandoffNodeRequest,
+  type HandoffNodeResponse,
+  type LandTaskRequest,
+  type LandTaskResponse,
   type NormalizedEvent,
+  type OpenExternalRequest,
+  type OpenExternalResponse,
   type OrchestrationMode,
   type PickDirectoryResponse,
+  type Project,
+  type ProjectGitInfo,
+  type PruneWorktreeRequest,
   type SendMessageRequest,
   type Task,
   type TaskNode,
+  type UpdateProjectRequest,
   type UpdateTaskConfigRequest,
 } from '@crewdesk/shared';
 import { z } from 'zod';
@@ -56,17 +86,31 @@ const HealthResponseSchema = z.object({
 });
 
 const EnginesResponseSchema = z.object({ engines: z.array(EngineProfileSchema) });
+const ProjectsResponseSchema = z.object({ projects: z.array(ProjectSchema) });
+const ProjectResponseSchema = z.object({ project: ProjectSchema });
+const ProjectGitResponseSchema = z.object({ git: ProjectGitInfoSchema });
+const PruneWorktreeResponseSchema = z.object({
+  ok: z.literal(true),
+  prunedPath: z.string(),
+  deletedBranch: z.string().nullable(),
+});
+const DeleteProjectResponseSchema = z.object({
+  ok: z.literal(true),
+  deletedTaskCount: z.number().int().nonnegative(),
+});
 const TasksResponseSchema = z.object({ tasks: z.array(TaskSchema) });
-const TaskResponseSchema = z.object({ task: TaskSchema });
+const TaskResponseSchema = z.object({ task: TaskSchema, project: ProjectSchema.optional() });
 const TaskDetailResponseSchema = z.object({
   task: TaskSchema,
   nodes: z.array(TaskNodeSchema),
   events: z.array(NormalizedEventSchema),
   diff: DiffSnapshotSchema,
+  handoffs: z.array(HandoffBundleSchema).optional(),
 });
 const SendMessageResponseSchema = z.object({ task: TaskSchema, node: TaskNodeSchema });
 const StopResponseSchema = z.object({ ok: z.literal(true), stopped: z.boolean() });
 const DiffResponseSchema = z.object({ diff: DiffSnapshotSchema });
+const HandoffsResponseSchema = z.object({ handoffs: z.array(HandoffBundleSchema) });
 const DeleteResponseSchema = z.object({ ok: z.literal(true) });
 
 export interface HealthResponse {
@@ -82,6 +126,7 @@ export interface TaskDetailResponse {
   nodes: TaskNode[];
   events: NormalizedEvent[];
   diff: DiffSnapshot;
+  handoffs?: HandoffBundle[];
 }
 
 export interface SendMessageResponse {
@@ -155,9 +200,62 @@ export function fetchTasks(): Promise<{ tasks: Task[] }> {
   return requestJson('/api/tasks', { method: 'GET' }, TasksResponseSchema, 'TasksResponse');
 }
 
-export async function createTask(req: CreateTaskRequest): Promise<{ task: Task }> {
+export async function createTask(req: CreateTaskRequest): Promise<{ task: Task; project?: Project }> {
   const parsed = CreateTaskRequestSchema.parse(req);
   return requestJson('/api/tasks', { method: 'POST', body: JSON.stringify(parsed) }, TaskResponseSchema, 'CreateTaskResponse');
+}
+
+export function fetchProjects(): Promise<{ projects: Project[] }> {
+  return requestJson('/api/projects', { method: 'GET' }, ProjectsResponseSchema, 'ProjectsResponse');
+}
+
+export function createProject(req: CreateProjectRequest): Promise<{ project: Project }> {
+  const parsed = CreateProjectRequestSchema.parse(req);
+  return requestJson('/api/projects', { method: 'POST', body: JSON.stringify(parsed) }, ProjectResponseSchema, 'CreateProjectResponse');
+}
+
+export function updateProject(projectId: string, req: UpdateProjectRequest): Promise<{ project: Project }> {
+  const parsed = UpdateProjectRequestSchema.parse(req);
+  return requestJson(
+    `/api/projects/${encodeURIComponent(projectId)}`,
+    { method: 'PATCH', body: JSON.stringify(parsed) },
+    ProjectResponseSchema,
+    'UpdateProjectResponse',
+  );
+}
+
+export function deleteProject(
+  projectId: string,
+  cleanupWorktrees = true,
+): Promise<{ ok: true; deletedTaskCount: number }> {
+  return requestJson(
+    `/api/projects/${encodeURIComponent(projectId)}?cleanupWorktrees=${cleanupWorktrees ? 'true' : 'false'}`,
+    { method: 'DELETE' },
+    DeleteProjectResponseSchema,
+    'DeleteProjectResponse',
+  );
+}
+
+export function fetchProjectGitInfo(projectId: string): Promise<{ git: ProjectGitInfo }> {
+  return requestJson(
+    `/api/projects/${encodeURIComponent(projectId)}/git`,
+    { method: 'GET' },
+    ProjectGitResponseSchema,
+    'ProjectGitResponse',
+  );
+}
+
+export function pruneProjectWorktree(
+  projectId: string,
+  req: PruneWorktreeRequest,
+): Promise<{ ok: true; prunedPath: string; deletedBranch: string | null }> {
+  const parsed = PruneWorktreeRequestSchema.parse(req);
+  return requestJson(
+    `/api/projects/${encodeURIComponent(projectId)}/worktrees/prune`,
+    { method: 'POST', body: JSON.stringify(parsed) },
+    PruneWorktreeResponseSchema,
+    'PruneWorktreeResponse',
+  );
 }
 
 export function fetchTaskDetail(taskId: string): Promise<TaskDetailResponse> {
@@ -253,5 +351,93 @@ export function pickDirectory(): Promise<PickDirectoryResponse> {
     { method: 'POST' },
     PickDirectoryResponseSchema,
     'PickDirectoryResponse',
+  );
+}
+
+/** 查询任务历次跨引擎 Handoff 审计记录。 */
+export function fetchTaskHandoffs(taskId: string): Promise<{ handoffs: HandoffBundle[] }> {
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}/handoffs`,
+    { method: 'GET' },
+    HandoffsResponseSchema,
+    'HandoffsResponse',
+  );
+}
+
+/** 导出 Handoff 快照或在同 Worktree 切换新引擎接管。 */
+export function handoffTaskNode(
+  taskId: string,
+  nodeId: string,
+  req: HandoffNodeRequest,
+): Promise<HandoffNodeResponse> {
+  const parsed = HandoffNodeRequestSchema.parse(req);
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}/nodes/${encodeURIComponent(nodeId)}/handoff`,
+    { method: 'POST', body: JSON.stringify(parsed) },
+    HandoffNodeResponseSchema,
+    'HandoffNodeResponse',
+  );
+}
+
+/** 触发生成离线单文件 HTML 验收报告。 */
+export function generateTaskReport(
+  taskId: string,
+  req: Partial<GenerateReportRequest> = {},
+): Promise<GenerateReportResponse> {
+  const parsed = GenerateReportRequestSchema.parse(req);
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}/report`,
+    { method: 'POST', body: JSON.stringify(parsed) },
+    GenerateReportResponseSchema,
+    'GenerateReportResponse',
+  );
+}
+
+/** 拼装离线 HTML 验收报告直连 URL（供 iframe 预览或浏览器下载）。 */
+export function getTaskReportUrl(
+  taskId: string,
+  options: { download?: boolean; refresh?: boolean; nonce?: number } = {},
+): string {
+  const params = new URLSearchParams();
+  if (options.download === true) params.set('download', '1');
+  if (options.refresh === true) params.set('refresh', '1');
+  if (options.nonce !== undefined) params.set('v', String(options.nonce));
+  const query = params.toString();
+  return `/api/tasks/${encodeURIComponent(taskId)}/report${query.length > 0 ? `?${query}` : ''}`;
+}
+
+/** 执行人工确认的代码落地动作（绝不自动 commit / push）。 */
+export function landTask(taskId: string, req: LandTaskRequest): Promise<LandTaskResponse> {
+  const parsed = LandTaskRequestSchema.parse(req);
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}/land`,
+    { method: 'POST', body: JSON.stringify(parsed) },
+    LandTaskResponseSchema,
+    'LandTaskResponse',
+  );
+}
+
+const ExternalAppsEnvelopeSchema = z.object({
+  apps: z.array(ExternalAppInfoSchema),
+});
+
+/** 探测宿主机已安装的可直达编辑器 / 终端 / 文件管理器。 */
+export function fetchExternalApps(): Promise<{ apps: ExternalAppInfo[] }> {
+  return requestJson(
+    '/api/system/external-apps',
+    { method: 'GET' },
+    ExternalAppsEnvelopeSchema,
+    'ExternalAppsResponse',
+  );
+}
+
+/** 在本机外部应用中安全打开指定目录。 */
+export function openExternalPath(req: OpenExternalRequest): Promise<OpenExternalResponse> {
+  const parsed = OpenExternalRequestSchema.parse(req);
+  return requestJson(
+    '/api/system/open-external',
+    { method: 'POST', body: JSON.stringify(parsed) },
+    OpenExternalResponseSchema,
+    'OpenExternalResponse',
   );
 }

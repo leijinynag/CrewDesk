@@ -35,6 +35,10 @@ export type QuotaReasonCategory = z.infer<typeof QuotaReasonCategorySchema>;
 export const OrchestrationModeSchema = z.enum(['single', 'multi']);
 export type OrchestrationMode = z.infer<typeof OrchestrationModeSchema>;
 
+/** 团队模式下的子模式：固定工作流（Planner->DAG->Reviewer）或群聊协同室。 */
+export const TeamSubModeSchema = z.enum(['workflow', 'group_chat']);
+export type TeamSubMode = z.infer<typeof TeamSubModeSchema>;
+
 /** 任务级状态机。 */
 export const TaskStatusSchema = z.enum([
   'idle',
@@ -79,6 +83,8 @@ export const BossPlanSubtaskSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
   assignedRole: z.string().min(1),
+  repoAlias: z.string().min(1).optional(),
+  planSection: z.string().min(1).optional(),
   brief: z.string().min(1),
   expectedFiles: z.array(z.string().min(1)),
   dependsOn: z.array(z.string().min(1)),
@@ -222,6 +228,10 @@ export const TaskSchema = z.object({
   reportPath: z.string().nullable(),
   /** 任务级可选自动备选链：多 Agent 模式下优先取 multiAgentConfig.fallbackChain。 */
   fallbackChain: z.array(z.string().min(1)).optional(),
+  /** 团队子模式（兼容历史夹具保持可选，持久化默认 'workflow'）。 */
+  teamSubMode: TeamSubModeSchema.optional(),
+  /** 当前激活的多版本 PLAN.md ID。 */
+  activePlanId: z.string().min(1).nullable().optional(),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
 });
@@ -400,6 +410,33 @@ export const WorktreeHooksConfigSchema = z.object({
 });
 export type WorktreeHooksConfig = z.infer<typeof WorktreeHooksConfigSchema>;
 
+/** 项目关联的可选次仓库定义（用于跨前后端等多仓库协同）。 */
+export const SecondaryRepoSchema = z.object({
+  id: z.string().min(1),
+  alias: z.string().min(1),
+  rootPath: z.string().min(1),
+  isGitRepo: z.boolean(),
+});
+export type SecondaryRepo = z.infer<typeof SecondaryRepoSchema>;
+
+/** 单仓库单 Worker 时的工作区策略：direct（直改原仓库联调）或 worktree（每会话独立 Worktree）。 */
+export const WorktreeIsolationModeSchema = z.enum(['direct', 'worktree']);
+export type WorktreeIsolationMode = z.infer<typeof WorktreeIsolationModeSchema>;
+
+/** 项目级可复用团队角色模板（阶段 2 群聊名册与工作流路由共同消费）。 */
+export const CrewRoleTemplateSchema = z.object({
+  id: z.string().min(1),
+  handle: z.string().regex(/^[a-zA-Z0-9_-]{2,24}$/),
+  displayName: z.string().min(1),
+  engineId: z.string().min(1),
+  model: z.string().nullable().default(null),
+  repoAlias: z.string().min(1).default('primary'),
+  writable: z.boolean().default(true),
+  systemPrompt: z.string().default(''),
+  skillPaths: z.array(z.string().min(1)).default([]),
+});
+export type CrewRoleTemplate = z.infer<typeof CrewRoleTemplateSchema>;
+
 /** 左侧边栏一级项目文件夹模型（一对多聚合同一仓库/目录的多个会话任务）。 */
 export const ProjectSchema = z.object({
   id: z.string().min(1),
@@ -408,6 +445,12 @@ export const ProjectSchema = z.object({
   isGitRepo: z.boolean(),
   pinned: z.boolean().default(false),
   worktreeHooks: WorktreeHooksConfigSchema.nullable().default(null),
+  /** 可选多仓库次目录列表（主仓库由 rootPath 表达）。 */
+  secondaryRepos: z.array(SecondaryRepoSchema).optional(),
+  /** 会话默认工作区隔离模式（仅单仓库并发 >= 2 时永远强制拉子 Worktree）。 */
+  worktreeIsolationMode: WorktreeIsolationModeSchema.optional(),
+  /** 项目级预设团队角色模板列表。 */
+  roleTemplates: z.array(CrewRoleTemplateSchema).optional(),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
 });
@@ -416,6 +459,8 @@ export type Project = z.infer<typeof ProjectSchema>;
 export const CreateProjectRequestSchema = z.object({
   rootPath: z.string().min(1),
   name: z.string().min(1).optional(),
+  secondaryRepos: z.array(SecondaryRepoSchema).optional(),
+  worktreeIsolationMode: WorktreeIsolationModeSchema.optional(),
 });
 export type CreateProjectRequest = z.infer<typeof CreateProjectRequestSchema>;
 
@@ -423,8 +468,89 @@ export const UpdateProjectRequestSchema = z.object({
   name: z.string().min(1).optional(),
   pinned: z.boolean().optional(),
   worktreeHooks: WorktreeHooksConfigSchema.nullable().optional(),
+  secondaryRepos: z.array(SecondaryRepoSchema).optional(),
+  worktreeIsolationMode: WorktreeIsolationModeSchema.optional(),
+  roleTemplates: z.array(CrewRoleTemplateSchema).optional(),
 });
 export type UpdateProjectRequest = z.infer<typeof UpdateProjectRequestSchema>;
+
+// ---------------------------------------------------------------------------
+// 会话级多版本工程 PLAN.md 与调度清单
+// ---------------------------------------------------------------------------
+
+export const TaskPlanStatusSchema = z.enum([
+  'draft',
+  'approved',
+  'executing',
+  'completed',
+  'superseded',
+]);
+export type TaskPlanStatus = z.infer<typeof TaskPlanStatusSchema>;
+
+export const PlanDispatchSubtaskSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  ownerHandle: z.string().min(1),
+  repoAlias: z.string().min(1).default('primary'),
+  planSection: z.string().min(1),
+  brief: z.string().min(1),
+  expectedFiles: z.array(z.string().min(1)),
+  dependsOn: z.array(z.string().min(1)),
+  verifyCommands: z.array(z.string().min(1)),
+});
+export type PlanDispatchSubtask = z.infer<typeof PlanDispatchSubtaskSchema>;
+
+export const TaskPlanManifestSchema = z.object({
+  complexity: z.enum(['simple', 'medium', 'complex']),
+  skipReview: z.boolean().default(false),
+  subtasks: z.array(PlanDispatchSubtaskSchema),
+  acceptanceCriteria: z.array(z.string().min(1)),
+});
+export type TaskPlanManifest = z.infer<typeof TaskPlanManifestSchema>;
+
+/** 持久化在 SQLite + `.crewdesk/plans/<taskId>/plan-NN.md` 的工程级方案。 */
+export const TaskPlanSchema = z.object({
+  id: z.string().min(1),
+  taskId: z.string().min(1),
+  seq: z.number().int().positive(),
+  title: z.string().min(1),
+  markdownPath: z.string().min(1),
+  markdownContent: z.string(),
+  manifest: TaskPlanManifestSchema.nullable().default(null),
+  status: TaskPlanStatusSchema,
+  createdByHandle: z.string().min(1),
+  createdAt: z.number().int().nonnegative(),
+  updatedAt: z.number().int().nonnegative(),
+});
+export type TaskPlan = z.infer<typeof TaskPlanSchema>;
+
+export const CreateTaskPlanRequestSchema = z.object({
+  title: z.string().min(1),
+  markdownContent: z.string().min(1),
+  manifest: TaskPlanManifestSchema.nullable().optional(),
+  createdByHandle: z.string().min(1).optional(),
+  setActive: z.boolean().optional(),
+});
+export type CreateTaskPlanRequest = z.infer<typeof CreateTaskPlanRequestSchema>;
+
+export const UpdateTaskPlanRequestSchema = z.object({
+  title: z.string().min(1).optional(),
+  markdownContent: z.string().min(1).optional(),
+  manifest: TaskPlanManifestSchema.nullable().optional(),
+  status: TaskPlanStatusSchema.optional(),
+  setActive: z.boolean().optional(),
+});
+export type UpdateTaskPlanRequest = z.infer<typeof UpdateTaskPlanRequestSchema>;
+
+export const TaskPlanResponseSchema = z.object({
+  plan: TaskPlanSchema,
+});
+export type TaskPlanResponse = z.infer<typeof TaskPlanResponseSchema>;
+
+export const TaskPlansResponseSchema = z.object({
+  plans: z.array(TaskPlanSchema),
+});
+export type TaskPlansResponse = z.infer<typeof TaskPlansResponseSchema>;
 
 export const ProjectGitRemoteSchema = z.object({
   name: z.string().min(1),

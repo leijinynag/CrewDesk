@@ -19,9 +19,11 @@ import type { TaskEventBus } from '../events/eventBus.js';
 import { computeDiffSnapshot, type DiffWatcherManager } from '../git/diffWatcher.js';
 import { BossPlanner } from './bossPlanner.js';
 import { DagScheduler, resolveWorkerEngine, type WorkerExecutionSummary } from './dagScheduler.js';
+import { PlanManager } from './planManager.js';
 import { parseAndValidateBossPlan, PlanValidationError } from './planParser.js';
 import { buildFixWorkerPrompt, parseReviewResult, ReviewRunner } from './reviewer.js';
 import { getCrewDeskPiSessionDir } from './taskContext.js';
+import { runVerifyGateForTask } from './verifyGate.js';
 import {
   AdapterNotAvailableError,
   EngineNotFoundError,
@@ -38,6 +40,7 @@ export interface MultiAgentOrchestratorDeps {
   bossPlanner?: BossPlanner;
   dagScheduler?: DagScheduler;
   reviewRunner?: ReviewRunner;
+  planManager?: PlanManager;
 }
 
 /**
@@ -54,9 +57,11 @@ export class MultiAgentOrchestrator {
   readonly bossPlanner: BossPlanner;
   readonly dagScheduler: DagScheduler;
   readonly reviewRunner: ReviewRunner;
+  readonly planManager: PlanManager;
 
   constructor(private readonly deps: MultiAgentOrchestratorDeps) {
     const { repos, eventBus, registry, processManager, diffWatcher } = deps;
+    this.planManager = deps.planManager ?? new PlanManager({ repos });
 
     // 是否由本编排器自行创建 BossPlanner。
     // 为什么需要这个判断：若外部测试显式注入了自定义 bossPlanner 并自己设置
@@ -64,7 +69,8 @@ export class MultiAgentOrchestrator {
     const ownsBossPlanner = deps.bossPlanner === undefined;
 
     this.bossPlanner =
-      deps.bossPlanner ?? new BossPlanner({ repos, eventBus, registry, processManager });
+      deps.bossPlanner ??
+      new BossPlanner({ repos, eventBus, registry, processManager, planManager: this.planManager });
     this.dagScheduler =
       deps.dagScheduler ??
       new DagScheduler({ repos, eventBus, registry, processManager, diffWatcher });
@@ -208,6 +214,8 @@ export class MultiAgentOrchestrator {
     this.activeTasks.set(taskId, controller);
 
     try {
+      this.planManager.syncActivePlanStatus(taskId, 'executing');
+
       // 阶段 1 —— DAG 并行编码与三方合并。
       const dagResult = await this.dagScheduler.executePlan(taskId, plan, config);
       if (dagResult.status !== 'completed') {
@@ -217,6 +225,7 @@ export class MultiAgentOrchestrator {
       }
 
       if (plan.skipReview) {
+        this.planManager.syncActivePlanStatus(taskId, 'completed');
         this.updateTaskStatus(taskId, 'completed', '执行完成（已跳过独立审阅）');
         return;
       }
@@ -230,8 +239,24 @@ export class MultiAgentOrchestrator {
         }
 
         const task = this.deps.repos.getTask(taskId) ?? initialTask;
+        const project =
+          task.projectId !== undefined && task.projectId !== null
+            ? this.deps.repos.getProject(task.projectId)
+            : this.deps.repos.getProjectByRootPath(task.targetDir);
 
-        this.updateTaskStatus(taskId, 'reviewing', `进入 Reviewer 独立审阅阶段（第 ${round}/${maxRounds} 轮）`);
+        this.updateTaskStatus(taskId, 'reviewing', `执行验证门禁并进入 Reviewer 审阅（第 ${round}/${maxRounds} 轮）`);
+
+        const verifyOutcome = await runVerifyGateForTask(
+          { repos: this.deps.repos, eventBus: this.deps.eventBus },
+          task,
+          project,
+          plan,
+          controller.signal,
+        );
+        if (verifyOutcome.aborted || controller.signal.aborted) {
+          this.updateTaskStatus(taskId, 'stopped', '任务已停止');
+          return;
+        }
 
         const diff = await computeDiffSnapshot(task);
         const reviewOutcome = await this.reviewRunner.runReview(taskId, {
@@ -239,6 +264,7 @@ export class MultiAgentOrchestrator {
           config,
           diff,
           workerSummaries: dagResult.workerSummaries,
+          verifyResults: verifyOutcome.results,
           round,
           signal: controller.signal,
         });
@@ -259,6 +285,7 @@ export class MultiAgentOrchestrator {
         const review = reviewOutcome.result;
 
         if (review.verdict === 'PASS') {
+          this.planManager.syncActivePlanStatus(taskId, 'completed');
           this.deps.repos.updateTask(taskId, { status: 'completed', updatedAt: Date.now() });
           this.publishStatus(taskId, 'completed', 'Reviewer 验收通过', {
             status: 'completed',

@@ -5,9 +5,12 @@ import {
   awaitChildExit,
   createLinkedAbortController,
   formatToolCallSummary,
+  isReadonlyExecutionMode,
+  isUnsupportedFlagError,
   normalizeModelFlag,
   probeBinary,
   safeJsonParse,
+  wrapReadonlyPrompt,
   type AgentAdapter,
   type AgentRunOptions,
   type AgentRunResult,
@@ -225,9 +228,14 @@ export function parseCodexJsonLine(rawLine: string, ctx: AdapterParseContext): C
   }
 }
 
-function buildCodexArgs(options: AgentRunOptions): string[] {
+export function buildCodexArgs(
+  options: AgentRunOptions,
+  opts: { skipReadonlyFlag?: boolean } = {},
+): string[] {
   const extraArgs = options.extraArgs ?? [];
   const model = normalizeModelFlag(options.model);
+  const readonlyMode =
+    isReadonlyExecutionMode(options.executionMode) && opts.skipReadonlyFlag !== true;
   if (options.sessionId === undefined) {
     return [
       'exec',
@@ -235,7 +243,7 @@ function buildCodexArgs(options: AgentRunOptions): string[] {
       '-C',
       options.cwd,
       '-s',
-      'workspace-write',
+      readonlyMode ? 'read-only' : 'workspace-write',
       ...(model !== undefined ? ['-m', model] : []),
       ...(options.jsonSchemaPath !== undefined ? ['--output-schema', options.jsonSchemaPath] : []),
       ...extraArgs,
@@ -249,6 +257,7 @@ function buildCodexArgs(options: AgentRunOptions): string[] {
     '--json',
     '-C',
     options.cwd,
+    ...(readonlyMode ? ['-c', 'sandbox_mode="read-only"'] : []),
     ...(model !== undefined ? ['-m', model] : []),
     ...extraArgs,
     '-',
@@ -267,8 +276,35 @@ export class CodexAdapter implements AgentAdapter {
   constructor(private readonly processManager: ProcessManager) {}
 
   async run(options: AgentRunOptions): Promise<AgentRunResult> {
+    const first = await this.runOnce(options, false);
+    if (
+      isReadonlyExecutionMode(options.executionMode) &&
+      first.exitCode !== 0 &&
+      !first.aborted &&
+      !first.quotaExceeded &&
+      isUnsupportedFlagError(first.errorMessage ?? '', ['-s', '--sandbox', 'sandbox_mode'])
+    ) {
+      options.onEvent({
+        taskId: options.taskId,
+        nodeId: options.nodeId,
+        agentId: options.agentId,
+        type: 'node.step',
+        summary: '当前 Codex CLI 不支持只读沙箱参数，降级为只读提示词重试',
+      });
+      return this.runOnce(
+        { ...options, prompt: wrapReadonlyPrompt(options.prompt, options.executionMode) },
+        true,
+      );
+    }
+    return first;
+  }
+
+  private async runOnce(
+    options: AgentRunOptions,
+    skipReadonlyFlag: boolean,
+  ): Promise<AgentRunResult> {
     const binaryPath = options.binaryPath ?? 'codex';
-    const args = buildCodexArgs(options);
+    const args = buildCodexArgs(options, { skipReadonlyFlag });
     const ctx: AdapterParseContext = {
       taskId: options.taskId,
       nodeId: options.nodeId,

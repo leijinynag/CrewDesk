@@ -6,6 +6,7 @@ import {
   TaskStatusSchema,
   type ApprovePlanRequest,
   type CreateProjectRequest,
+  type CreateTaskPlanRequest,
   type CreateTaskRequest,
   type DiffSnapshot,
   type EngineProfile,
@@ -20,9 +21,11 @@ import {
   type Project,
   type Task,
   type TaskNode,
+  type TaskPlan,
   type TaskStatus,
   type UpdateProjectRequest,
   type UpdateTaskConfigRequest,
+  type UpdateTaskPlanRequest,
 } from '@crewdesk/shared';
 import { z } from 'zod';
 import { create } from 'zustand';
@@ -221,6 +224,7 @@ export interface CrewDataState {
   eventsByTask: Record<string, NormalizedEvent[]>;
   diffByTask: Record<string, DiffSnapshot | undefined>;
   handoffsByTask: Record<string, HandoffBundle[]>;
+  plansByTask: Record<string, TaskPlan[]>;
   sseStatus: SseConnectionStatus;
   probing: boolean;
   creatingProject: boolean;
@@ -252,6 +256,8 @@ export interface CrewDataState {
   handoffModalNodeId: string | null;
   handoffBusy: boolean;
   reportModalOpen: boolean;
+  plansDrawerOpen: boolean;
+  savingPlan: boolean;
   generatingReport: boolean;
   landingBusy: boolean;
   lastLandResult: LandTaskResponse | null;
@@ -312,6 +318,11 @@ interface CrewActions {
   handoffNode(nodeId: string, req: HandoffNodeRequest): Promise<boolean>;
   openReportModal(): void;
   closeReportModal(): void;
+  openPlansDrawer(): void;
+  closePlansDrawer(): void;
+  refreshTaskPlans(taskId: string): Promise<void>;
+  createTaskPlan(taskId: string, req: CreateTaskPlanRequest): Promise<TaskPlan | null>;
+  updateTaskPlan(taskId: string, planId: string, req: UpdateTaskPlanRequest): Promise<TaskPlan | null>;
   generateReport(enhanceWithAi?: boolean): Promise<boolean>;
   landActiveTask(req: LandTaskRequest): Promise<LandTaskResponse | null>;
   clearLastLandResult(): void;
@@ -565,6 +576,7 @@ const initialDataState: CrewDataState = {
   eventsByTask: {},
   diffByTask: {},
   handoffsByTask: {},
+  plansByTask: {},
   sseStatus: 'disconnected',
   probing: false,
   creatingProject: false,
@@ -588,6 +600,8 @@ const initialDataState: CrewDataState = {
   handoffModalNodeId: null,
   handoffBusy: false,
   reportModalOpen: false,
+  plansDrawerOpen: false,
+  savingPlan: false,
   generatingReport: false,
   landingBusy: false,
   lastLandResult: null,
@@ -708,6 +722,7 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
       maximizedChatNodeId: null,
       handoffModalNodeId: null,
       reportModalOpen: false,
+      plansDrawerOpen: false,
       lastLandResult: null,
       sseStatus: 'disconnected',
       errorBanner: null,
@@ -724,6 +739,7 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
         eventsByTask: { ...state.eventsByTask, [taskId]: detail.events },
         diffByTask: { ...state.diffByTask, [taskId]: detail.diff },
         handoffsByTask: { ...state.handoffsByTask, [taskId]: detail.handoffs ?? [] },
+        plansByTask: { ...state.plansByTask, [taskId]: detail.plans ?? [] },
       }));
 
       const client = new TaskSSEClient({
@@ -771,6 +787,10 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
                     handoffsByTask: {
                       ...state.handoffsByTask,
                       [event.taskId]: freshDetail.handoffs ?? [],
+                    },
+                    plansByTask: {
+                      ...state.plansByTask,
+                      [event.taskId]: freshDetail.plans ?? state.plansByTask[event.taskId] ?? [],
                     },
                   }));
                 })
@@ -890,6 +910,7 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
         const eventsByTask = { ...state.eventsByTask };
         const diffByTask = { ...state.diffByTask };
         const handoffsByTask = { ...state.handoffsByTask };
+        const plansByTask = { ...state.plansByTask };
         const openChatNodeIdsByTask = { ...state.openChatNodeIdsByTask };
         const diffUnseenByTask = { ...state.diffUnseenByTask };
         for (const id of removedTaskIds) {
@@ -897,6 +918,7 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
           delete eventsByTask[id];
           delete diffByTask[id];
           delete handoffsByTask[id];
+          delete plansByTask[id];
           delete openChatNodeIdsByTask[id];
           delete diffUnseenByTask[id];
         }
@@ -911,6 +933,7 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
           eventsByTask,
           diffByTask,
           handoffsByTask,
+          plansByTask,
           openChatNodeIdsByTask,
           diffUnseenByTask,
           activeTaskId: activeRemoved ? null : state.activeTaskId,
@@ -1229,6 +1252,71 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
     set({ reportModalOpen: false });
   },
 
+  openPlansDrawer: () => {
+    const taskId = get().activeTaskId;
+    set({ plansDrawerOpen: true, errorBanner: null });
+    if (taskId !== null) {
+      void get().refreshTaskPlans(taskId);
+    }
+  },
+
+  closePlansDrawer: () => {
+    set({ plansDrawerOpen: false });
+  },
+
+  refreshTaskPlans: async (taskId) => {
+    try {
+      const { plans } = await api.fetchTaskPlans(taskId);
+      set((state) => ({
+        plansByTask: { ...state.plansByTask, [taskId]: plans },
+      }));
+    } catch (error) {
+      set({ errorBanner: toErrorMessage(error) });
+    }
+  },
+
+  createTaskPlan: async (taskId, req) => {
+    set({ savingPlan: true, errorBanner: null });
+    try {
+      const { plan } = await api.createTaskPlan(taskId, req);
+      const { plans } = await api.fetchTaskPlans(taskId);
+      set((state) => ({
+        plansByTask: { ...state.plansByTask, [taskId]: plans },
+        tasks:
+          req.setActive === true
+            ? state.tasks.map((t) => (t.id === taskId ? { ...t, activePlanId: plan.id } : t))
+            : state.tasks,
+      }));
+      return plan;
+    } catch (error) {
+      set({ errorBanner: toErrorMessage(error) });
+      return null;
+    } finally {
+      set({ savingPlan: false });
+    }
+  },
+
+  updateTaskPlan: async (taskId, planId, req) => {
+    set({ savingPlan: true, errorBanner: null });
+    try {
+      const { plan } = await api.updateTaskPlan(taskId, planId, req);
+      const { plans } = await api.fetchTaskPlans(taskId);
+      set((state) => ({
+        plansByTask: { ...state.plansByTask, [taskId]: plans },
+        tasks:
+          req.setActive === true
+            ? state.tasks.map((t) => (t.id === taskId ? { ...t, activePlanId: plan.id } : t))
+            : state.tasks,
+      }));
+      return plan;
+    } catch (error) {
+      set({ errorBanner: toErrorMessage(error) });
+      return null;
+    } finally {
+      set({ savingPlan: false });
+    }
+  },
+
   generateReport: async (enhanceWithAi = true) => {
     const taskId = get().activeTaskId;
     if (taskId === null) return false;
@@ -1358,6 +1446,8 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
         delete diffByTask[taskId];
         const handoffsByTask = { ...state.handoffsByTask };
         delete handoffsByTask[taskId];
+        const plansByTask = { ...state.plansByTask };
+        delete plansByTask[taskId];
         const openChatNodeIdsByTask = { ...state.openChatNodeIdsByTask };
         delete openChatNodeIdsByTask[taskId];
         const diffUnseenByTask = { ...state.diffUnseenByTask };
@@ -1371,6 +1461,7 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
           eventsByTask,
           diffByTask,
           handoffsByTask,
+          plansByTask,
           openChatNodeIdsByTask,
           diffUnseenByTask,
           activeTaskId: state.activeTaskId === taskId ? null : state.activeTaskId,

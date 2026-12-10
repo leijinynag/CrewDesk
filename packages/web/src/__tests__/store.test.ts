@@ -91,6 +91,7 @@ function makeState(overrides: Partial<CrewDataState> = {}): CrewDataState {
     eventsByTask: {},
     diffByTask: {},
     handoffsByTask: {},
+    plansByTask: {},
     sseStatus: 'disconnected',
     probing: false,
     creatingProject: false,
@@ -114,6 +115,8 @@ function makeState(overrides: Partial<CrewDataState> = {}): CrewDataState {
     handoffModalNodeId: null,
     handoffBusy: false,
     reportModalOpen: false,
+    plansDrawerOpen: false,
+    savingPlan: false,
     generatingReport: false,
     landingBusy: false,
     lastLandResult: null,
@@ -439,5 +442,11 @@ describe('reduceTaskEvent', () => {
     expect(useCrewStore.getState().projectSettingsModalId).toBe('proj-pinned');
     useCrewStore.getState().closeProjectSettings();
     expect(useCrewStore.getState().projectSettingsModalId).toBeNull();
+
+    useCrewStore.setState({ activeTaskId: null, plansDrawerOpen: false });
+    useCrewStore.getState().openPlansDrawer();
+    expect(useCrewStore.getState().plansDrawerOpen).toBe(true);
+    useCrewStore.getState().closePlansDrawer();
+    expect(useCrewStore.getState().plansDrawerOpen).toBe(false);
   });
 });

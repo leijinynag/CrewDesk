@@ -36,8 +36,8 @@ export interface AgentRunOptions {
   extraArgs?: string[];
   /** 供支持原生 Schema 约束的引擎使用（如 agy --json-schema、codex --output-schema）。 */
   jsonSchemaPath?: string;
-  /** 执行模式：plan 只产出计划，edit 直接修改工作区。 */
-  executionMode?: 'plan' | 'edit';
+  /** 执行模式：plan 只产出计划，readonly 只读研判/审阅，edit/auto 允许修改工作区。 */
+  executionMode?: 'auto' | 'plan' | 'readonly' | 'edit';
   /** 心跳超时阈值（毫秒）；未提供时回退环境变量 / 默认 5 分钟，<=0 关闭看门狗。 */
   heartbeatTimeoutMs?: number;
   signal: AbortSignal;
@@ -289,6 +289,34 @@ export function resolveExecutable(binaryPath: string): string | undefined {
     }
   }
   return undefined;
+}
+
+export function isReadonlyExecutionMode(mode?: AgentRunOptions['executionMode']): boolean {
+  return mode === 'plan' || mode === 'readonly';
+}
+
+const READONLY_CONSTRAINT_HEADER =
+  '[只读约束] 本次执行处于只读规划/研判模式：严禁新建、修改或删除任何项目代码文件，严禁执行有副作用的写命令；仅允许调研代码并输出文本/结构化方案。';
+
+export function wrapReadonlyPrompt(
+  prompt: string,
+  mode?: AgentRunOptions['executionMode'],
+): string {
+  if (!isReadonlyExecutionMode(mode)) return prompt;
+  if (prompt.startsWith(READONLY_CONSTRAINT_HEADER)) return prompt;
+  return `${READONLY_CONSTRAINT_HEADER}\n\n${prompt}`;
+}
+
+export function isUnsupportedFlagError(text: string, flagNames: readonly string[]): boolean {
+  const lower = text.toLowerCase();
+  const hasUnknownPhrase =
+    lower.includes('unknown option') ||
+    lower.includes('unrecognized option') ||
+    lower.includes('unexpected argument') ||
+    lower.includes('unknown flag') ||
+    lower.includes('invalid option');
+  if (!hasUnknownPhrase) return false;
+  return flagNames.some((flag) => lower.includes(flag.toLowerCase()));
 }
 
 /**

@@ -369,8 +369,8 @@ export async function computeDiffSnapshot(
 ): Promise<DiffSnapshot> {
   const generatedAt = Date.now();
 
-  if (task.isGitRepo && task.worktreePath) {
-    const cwd = task.worktreePath;
+  if (task.isGitRepo) {
+    const cwd = task.worktreePath ?? task.targetDir;
     const [statusResult, headCheck] = await Promise.all([
       execGit(['-c', 'core.quotePath=false', 'status', '--porcelain=v1', '-uall'], cwd),
       execGit(['rev-parse', '--verify', 'HEAD'], cwd),

@@ -4,6 +4,7 @@ import {
   parseOrThrow,
   type BossPlan,
   type EngineProfile,
+  type Project,
   type Task,
 } from '@crewdesk/shared';
 
@@ -179,6 +180,112 @@ export function validatePlanDag(
   }
 }
 
+export interface ParsedBossPlanOutput {
+  plan: BossPlan;
+  markdownContent: string;
+}
+
+/**
+ * 若 Boss 输出为纯 JSON（或历史夹具），从结构化字段合成可读的工程 Markdown 设计文档。
+ */
+export function synthesizeMarkdownFromBossPlan(plan: BossPlan): string {
+  if (plan.intent === 'direct_reply') {
+    return `# ${plan.goalSummary}\n\n${plan.directReply ?? ''}\n`;
+  }
+
+  const lines: string[] = [
+    `# ${plan.goalSummary}`,
+    '',
+    `- 复杂度：\`${plan.complexity}\``,
+    `- 独立审阅：${plan.skipReview ? '跳过' : '开启'}`,
+    '',
+    '## 架构设计与策略',
+    plan.architectureNotes.trim().length > 0 ? plan.architectureNotes.trim() : '按结构化切片分工实施并验证。',
+    '',
+    '## 子任务拆分',
+  ];
+
+  for (const sub of plan.subtasks) {
+    lines.push('');
+    lines.push(`### ${sub.id}: ${sub.title}`);
+    lines.push(`- 负责角色/引擎：\`${sub.assignedRole}\``);
+    lines.push(`- 目标仓库：\`${sub.repoAlias ?? 'primary'}\``);
+    lines.push(`- 依赖切片：${sub.dependsOn.length > 0 ? sub.dependsOn.map((d) => `\`${d}\``).join(', ') : '无'}`);
+    lines.push(
+      `- 预期文件：${sub.expectedFiles.length > 0 ? sub.expectedFiles.map((f) => `\`${f}\``).join(', ') : '（按需调整）'}`,
+    );
+    lines.push(
+      `- 验证命令：${sub.verifyCommands.length > 0 ? sub.verifyCommands.map((c) => `\`${c}\``).join(' && ') : '（无）'}`,
+    );
+    lines.push('');
+    lines.push(sub.brief);
+  }
+
+  if (plan.acceptanceCriteria.length > 0) {
+    lines.push('', '## 验收标准');
+    for (const item of plan.acceptanceCriteria) {
+      lines.push(`- [ ] ${item}`);
+    }
+  }
+
+  return `${lines.join('\n')}\n`;
+}
+
+/**
+ * 从 Boss 原始输出中同时提取：
+ * 1) JSON 调度清单（支持末尾 ```json crewdesk-manifest / ```json 代码块，或裸 JSON）；
+ * 2) 前置完整工程设计 Markdown 正文（若无前置正文则自动合成）。
+ */
+export function parseBossOutputWithMarkdown(
+  rawText: string,
+  options: { forceOrchestrate?: boolean } = {},
+): ParsedBossPlanOutput {
+  const trimmed = rawText.trim();
+  let jsonText: string;
+  let markdownBody = '';
+
+  const manifestRegex = /```(?:json\s+crewdesk-manifest|crewdesk-manifest|json)?\s*\n([\s\S]*?)```\s*$/i;
+  const trailingMatch = trimmed.match(manifestRegex);
+
+  if (trailingMatch !== null && trailingMatch.index !== undefined) {
+    jsonText = (trailingMatch[1] ?? '').trim();
+    markdownBody = trimmed.slice(0, trailingMatch.index).trim();
+  } else {
+    jsonText = extractJsonBlock(trimmed);
+    const jsonPos = trimmed.indexOf(jsonText);
+    if (jsonPos > 0) {
+      markdownBody = trimmed.slice(0, jsonPos).trim();
+    }
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new PlanValidationError(`Boss 输出不是合法 JSON: ${detail}`);
+  }
+
+  let plan: BossPlan;
+  try {
+    plan = parseOrThrow(BossPlanSchema, parsed, 'BossPlan');
+    validatePlanDag(plan, options);
+  } catch (error) {
+    if (error instanceof ProtocolValidationError) {
+      throw new PlanValidationError(error.message);
+    }
+    throw error;
+  }
+
+  const normalizedMarkdown =
+    markdownBody.length > 20 ? `${markdownBody}\n` : synthesizeMarkdownFromBossPlan(plan);
+
+  return {
+    plan,
+    markdownContent: normalizedMarkdown,
+  };
+}
+
 /**
  * 解析并校验 Boss 输出的规划文本。
  *
@@ -189,26 +296,7 @@ export function parseAndValidateBossPlan(
   rawText: string,
   options: { forceOrchestrate?: boolean } = {},
 ): BossPlan {
-  const jsonText = extractJsonBlock(rawText);
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(jsonText);
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new PlanValidationError(`Boss 输出不是合法 JSON: ${detail}`);
-  }
-
-  try {
-    const plan = parseOrThrow(BossPlanSchema, parsed, 'BossPlan');
-    validatePlanDag(plan, options);
-    return plan;
-  } catch (error) {
-    if (error instanceof ProtocolValidationError) {
-      throw new PlanValidationError(error.message);
-    }
-    throw error;
-  }
+  return parseBossOutputWithMarkdown(rawText, options).plan;
 }
 
 /**
@@ -223,6 +311,7 @@ export function buildBossPlanPrompt(input: {
   goal: string;
   task: Task;
   availableEngines: EngineProfile[];
+  project?: Project;
   priorSummary?: string;
   revisionFeedback?: string;
   forceOrchestrate?: boolean;
@@ -231,51 +320,62 @@ export function buildBossPlanPrompt(input: {
     .map((engine) => `- ${engine.id} (${engine.displayName})`)
     .join('\n');
 
+  const repoLines = [`- primary: ${input.project?.rootPath ?? input.task.targetDir}`];
+  for (const sec of input.project?.secondaryRepos ?? []) {
+    repoLines.push(`- ${sec.alias}: ${sec.rootPath}`);
+  }
+
   const routingGuide = input.forceOrchestrate
     ? [
         '【强制多 Agent 编排模式已开启】',
-        '- 本轮用户显式开启了「强化协作」，你必须设置 intent: "orchestrate" 且 skipReview: false，并拆分出至少 1 个可执行 subtasks；严禁返回 direct_reply。',
+        '- 本轮用户显式开启了「强化协作」，你必须先输出完整工程技术方案（Markdown），并在文末附带 `crewdesk-manifest` JSON 块，设置 `intent: "orchestrate"` 且 `skipReview: false`，拆出至少 1 个可执行 subtasks；严禁返回 direct_reply。',
       ]
     : [
         '【智能分流规则（重要）】',
         '1. 如果用户只是在打招呼、询问模型/环境、解释概念、代码只读分析/问答，且【不需要新增或修改任何文件】：',
-        '   - 设置 intent: "direct_reply"，把清晰简洁的中文答案填入 directReply 字段；',
+        '   - 直接输出一个 JSON 对象，设置 intent: "direct_reply"，把清晰简洁的中文答案填入 directReply 字段；',
         '   - subtasks 填 []，acceptanceCriteria 填 []，skipReview 填 true，goalSummary 填一句话问题摘要，complexity 填 "simple"，architectureNotes 填 ""。',
         '2. 如果任务需要实际新增、修改、重构或调试代码：',
-        '   - 设置 intent: "orchestrate"，不要填 directReply，拆分可执行 subtasks；',
+        '   - 请先做必要的只读调研，输出一份**完整的工程级技术方案（Markdown）**，随后在末尾附带一个 ```` ```json crewdesk-manifest ```` 调度清单代码块；',
+        '   - Markdown 正文建议包含：`## 背景与现状调研`、`## 架构设计与接口契约`、`## 分片详细设计`（每个子任务一个 `### <subtaskId>: <title>` 小节）、`## 风险与验证策略`；',
         '   - 若仅为极小改动（例如单文件数行配置或注释）且确定无需独立审阅，可设 skipReview: true；常规代码改动保持 skipReview: false。',
       ];
 
   const lines: string[] = [
     '你是一名多 Agent 开发团队的 Boss 规划者。',
     '',
-    '请先做必要的只读调研，然后输出一个严格符合 BossPlan JSON 结构的对象。',
+    '当前处于只读规划模式，严禁改动任何业务代码文件；请基于真实代码调研输出可落地的技术方案与调度清单。',
     '',
     ...routingGuide,
     '',
-    '【强制输出约束】',
-    '1. 只输出一个 JSON 对象，不要输出任何解释文字、前后缀或 Markdown 代码块。',
+    '【末尾调度清单 JSON 规范】',
+    '1. 调度 JSON 放在整个回答末尾的 ```` ```json crewdesk-manifest ... ``` ```` 代码块中（简单 direct_reply 可直接输出裸 JSON）。',
     '2. JSON 必须包含如下字段：',
     '   intent: "direct_reply" | "orchestrate"',
     '   directReply?: string（仅 direct_reply 时必填）',
     '   skipReview: boolean（默认 false）',
     '   goalSummary: 目标摘要（非空字符串）',
     '   complexity: 复杂度，取值 simple | medium | complex',
-    '   architectureNotes: 架构说明（字符串）',
+    '   architectureNotes: 架构摘要（字符串）',
     '   subtasks: 子任务数组（orchestrate 时至少 1 项），每个元素包含：',
     '     id: 唯一字符串（例如 w1、w2）',
     '     title: 子任务标题（非空字符串）',
     '     assignedRole: 建议执行的 Worker 引擎 ID，必须从下方可用引擎清单中选择',
-    '     brief: 该子任务的工作说明（非空字符串）',
+    '     repoAlias?: 所属项目仓库别名（默认 "primary"，跨仓库任务从下方仓库列表选择）',
+    '     planSection?: 指向上述 Markdown 中的章节标题（例如 "### w1: ..."）',
+    '     brief: 该子任务的详细工作说明（非空字符串）',
     '     expectedFiles: 预期产出的文件路径数组',
     '     dependsOn: 依赖的其他子任务 id 数组（无依赖填 []）',
-    '     verifyCommands: 验证命令数组',
+    '     verifyCommands: 验证命令数组（合并后将自动执行真实命令校验）',
     '   acceptanceCriteria: 验收标准字符串数组',
     '3. dependsOn 只能引用其他子任务 id，不能引用自身，也不能形成依赖环。',
-    '4. 尽量把可并行子任务的 expectedFiles 设计为互斥文件，减少合并冲突。',
+    '4. 同一仓库内的可并行子任务尽量把 expectedFiles 设计为互斥文件，减少合并冲突。',
     '',
     `【用户请求】\n${input.goal}`,
-    `【任务信息】标题：${input.task.title}；默认引擎：${input.task.defaultEngineId}；目标目录：${input.task.targetDir}`,
+    `【任务信息】标题：${input.task.title}；默认引擎：${input.task.defaultEngineId}`,
+    '',
+    '【可用仓库列表（repoAlias）】',
+    repoLines.join('\n'),
     '',
     '【可用 Worker 引擎 ID】',
     engineList.length > 0 ? engineList : '（无可用引擎，回退到任务默认引擎）',
@@ -289,6 +389,6 @@ export function buildBossPlanPrompt(input: {
     lines.push('', '【人工修改意见（必须据此修订方案，intent 保持 orchestrate）】', input.revisionFeedback);
   }
 
-  lines.push('', '现在请只输出 JSON。');
+  lines.push('', '现在请先输出完整 Markdown 技术方案，并在末尾附上 ```json crewdesk-manifest 代码块（或直接回答 simple 问答 JSON）。');
   return lines.join('\n');
 }

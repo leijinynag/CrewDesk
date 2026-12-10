@@ -25,6 +25,7 @@ import {
   EngineNotFoundError,
   TaskNotFoundError,
 } from './singleRunner.js';
+import type { VerifyGateResult } from './verifyGate.js';
 
 /**
  * Reviewer 输出解析失败。
@@ -132,9 +133,19 @@ export function buildReviewerPrompt(input: {
   plan: BossPlan;
   diff: DiffSnapshot;
   workerSummaries: WorkerExecutionSummary[];
+  verifyResults?: VerifyGateResult[];
   round: number;
   maxRounds: number;
 }): string {
+  const verifySection =
+    input.verifyResults === undefined || input.verifyResults.length === 0
+      ? ['（本次未配置自动化验证命令）']
+      : input.verifyResults.map((v) => {
+          const status = v.passed ? 'PASS' : `FAILED (exit=${v.exitCode})`;
+          const tail = v.outputTail.length > 0 ? `\n  日志摘要: ${v.outputTail.slice(-400)}` : '';
+          return `- [${status}] [${v.repoAlias}] \`${v.command}\` (${v.durationMs}ms)${tail}`;
+        });
+
   const lines: string[] = [
     '你是一名只读的代码 Reviewer，负责验收多 Agent 团队刚刚完成的工作区改动。',
     '',
@@ -162,6 +173,9 @@ export function buildReviewerPrompt(input: {
     }),
     '',
     `【本轮审阅】第 ${input.round}/${input.maxRounds} 轮`,
+    '',
+    '【真实命令验证门禁结果】',
+    ...verifySection,
     '',
     '【真实代码改动（Unified Diff）】',
     ...buildDiffSection(input.diff),
@@ -271,6 +285,7 @@ export class ReviewRunner {
       config: MultiAgentConfig;
       diff: DiffSnapshot;
       workerSummaries: WorkerExecutionSummary[];
+      verifyResults?: VerifyGateResult[];
       round: number;
       signal: AbortSignal;
     },
@@ -335,6 +350,7 @@ export class ReviewRunner {
       plan: options.plan,
       diff: options.diff,
       workerSummaries: options.workerSummaries,
+      verifyResults: options.verifyResults,
       round: options.round,
       maxRounds: options.config.maxReviewRounds,
     });
@@ -399,17 +415,34 @@ export class ReviewRunner {
 
       try {
         const reviewResult = parseReviewResult(result.finalText);
+        const failedVerifies = (options.verifyResults ?? []).filter((v) => !v.passed);
+        const enforcedResult: ReviewResult =
+          failedVerifies.length > 0 && reviewResult.verdict === 'PASS'
+            ? {
+                verdict: 'CHANGES_REQUESTED',
+                score: Math.min(reviewResult.score, 4),
+                summary: `验证门禁未通过（${failedVerifies.length} 条命令失败），强制打回返工：${reviewResult.summary}`,
+                issues: [
+                  ...failedVerifies.map((v) => ({
+                    path: `verify:${v.repoAlias}`,
+                    severity: 'error' as const,
+                    message: `验证命令 \`${v.command}\` 失败 (exit=${v.exitCode}): ${v.outputTail.slice(-300) || '无日志'}`,
+                  })),
+                  ...reviewResult.issues,
+                ],
+              }
+            : reviewResult;
         const endedAt = Date.now();
 
         this.restoreEngineIfRateLimited(reviewerEngine.id);
 
         // 审阅结论只写回 reviewResult，任务级状态由 MultiAgentOrchestrator 统一收敛。
-        repos.updateTask(taskId, { reviewResult, updatedAt: endedAt });
+        repos.updateTask(taskId, { reviewResult: enforcedResult, updatedAt: endedAt });
         repos.updateNode(node.id, {
           status: 'done',
           sessionId: sessionId ?? null,
           endedAt,
-          bubble: `审阅 ${reviewResult.verdict}（${reviewResult.score}/10）`,
+          bubble: `审阅 ${enforcedResult.verdict}（${enforcedResult.score}/10）`,
         });
 
         eventBus.publish({
@@ -418,18 +451,18 @@ export class ReviewRunner {
           agentId: reviewerEngine.id,
           type: 'node.completed',
           summary: '独立审阅完成',
-          payload: { reviewResult, sessionId },
+          payload: { reviewResult: enforcedResult, sessionId },
         });
         eventBus.publish({
           taskId,
           nodeId: node.id,
           agentId: reviewerEngine.id,
           type: 'review.completed',
-          summary: `审阅结果: ${reviewResult.verdict}`,
-          payload: { reviewResult, round: options.round },
+          summary: `审阅结果: ${enforcedResult.verdict}`,
+          payload: { reviewResult: enforcedResult, round: options.round },
         });
 
-        return { outcome: 'reviewed', result: reviewResult, nodeId: node.id };
+        return { outcome: 'reviewed', result: enforcedResult, nodeId: node.id };
       } catch (error) {
         if (!(error instanceof ReviewValidationError)) {
           const message = error instanceof Error ? error.message : String(error);

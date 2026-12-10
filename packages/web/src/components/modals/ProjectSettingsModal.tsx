@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState, type ReactElement } from 'react';
 
-import type { ProjectGitInfo, WorktreeHooksConfig } from '@crewdesk/shared';
+import type { ProjectGitInfo, SecondaryRepo, WorktreeHooksConfig, WorktreeIsolationMode } from '@crewdesk/shared';
 
-import { fetchProjectGitInfo, pruneProjectWorktree } from '../../api/client';
+import { fetchProjectGitInfo, pickDirectory, pruneProjectWorktree } from '../../api/client';
 import { useCrewStore } from '../../stores/useCrewStore';
 import { ExternalOpenMenu } from '../ui/ExternalOpenMenu';
 import { PixelIcon } from '../ui/PixelIcon';
@@ -90,6 +90,9 @@ export function ProjectSettingsModal(): ReactElement {
   const [cleanupWorktrees, setCleanupWorktrees] = useState(true);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [deletingProject, setDeletingProject] = useState(false);
+  const [secAliasInput, setSecAliasInput] = useState('');
+  const [secPathInput, setSecPathInput] = useState('');
+  const [pickingSecDir, setPickingSecDir] = useState(false);
 
   const [gitInfo, setGitInfo] = useState<ProjectGitInfo | null>(null);
   const [loadingGit, setLoadingGit] = useState(false);
@@ -127,6 +130,8 @@ export function ProjectSettingsModal(): ReactElement {
     setCleanupWorktrees(true);
     setConfirmingDelete(false);
     setDeletingProject(false);
+    setSecAliasInput('');
+    setSecPathInput('');
     const draft = hooksToDraft(project.worktreeHooks);
     setCopyFilesText(draft.copyFilesText);
     setSymlinkDirsText(draft.symlinkDirsText);
@@ -182,6 +187,88 @@ export function ProjectSettingsModal(): ReactElement {
       setGeneralFeedback(nextPinned ? '已置顶项目' : '已取消置顶');
     } else {
       setGeneralError(useCrewStore.getState().errorBanner ?? '更新置顶状态失败');
+    }
+  };
+
+  const handleIsolationChange = async (mode: WorktreeIsolationMode): Promise<void> => {
+    if ((project.worktreeIsolationMode ?? 'worktree') === mode) return;
+    setGeneralFeedback(null);
+    setGeneralError(null);
+    setSavingGeneral(true);
+    const ok = await updateProject(project.id, { worktreeIsolationMode: mode });
+    setSavingGeneral(false);
+    if (ok) {
+      setGeneralFeedback(
+        mode === 'direct'
+          ? '已切换为直改原仓库（单仓库单 Worker 免 Worktree，并发 ≥2 自动隔离）'
+          : '已切换为每会话独立 Worktree 安全隔离',
+      );
+    } else {
+      setGeneralError(useCrewStore.getState().errorBanner ?? '更新隔离策略失败');
+    }
+  };
+
+  const handlePickSecondaryDir = async (): Promise<void> => {
+    if (pickingSecDir) return;
+    setPickingSecDir(true);
+    setGeneralError(null);
+    try {
+      const picked = await pickDirectory();
+      if (!picked.canceled && picked.path !== null) {
+        setSecPathInput(picked.path);
+        if (secAliasInput.trim().length === 0) {
+          const base = picked.path.split(/[\\/]/).filter(Boolean).pop() ?? '';
+          if (base.length > 0 && base !== 'primary') {
+            setSecAliasInput(base);
+          }
+        }
+      }
+    } catch (error: unknown) {
+      setGeneralError(error instanceof Error ? error.message : '选择次仓库目录失败');
+    } finally {
+      setPickingSecDir(false);
+    }
+  };
+
+  const handleAddSecondaryRepo = async (): Promise<void> => {
+    const alias = secAliasInput.trim();
+    const rootPath = secPathInput.trim();
+    setGeneralFeedback(null);
+    setGeneralError(null);
+    if (alias.length === 0 || rootPath.length === 0) {
+      setGeneralError('请填写次仓库别名与目录路径');
+      return;
+    }
+    const existing = project.secondaryRepos ?? [];
+    const nextItem: SecondaryRepo = {
+      id: `sec-${Date.now()}`,
+      alias,
+      rootPath,
+      isGitRepo: false,
+    };
+    setSavingGeneral(true);
+    const ok = await updateProject(project.id, { secondaryRepos: [...existing, nextItem] });
+    setSavingGeneral(false);
+    if (ok) {
+      setSecAliasInput('');
+      setSecPathInput('');
+      setGeneralFeedback(`已关联次仓库 @${alias}`);
+    } else {
+      setGeneralError(useCrewStore.getState().errorBanner ?? '添加次仓库失败');
+    }
+  };
+
+  const handleRemoveSecondaryRepo = async (repoId: string): Promise<void> => {
+    setGeneralFeedback(null);
+    setGeneralError(null);
+    const nextList = (project.secondaryRepos ?? []).filter((item) => item.id !== repoId);
+    setSavingGeneral(true);
+    const ok = await updateProject(project.id, { secondaryRepos: nextList });
+    setSavingGeneral(false);
+    if (ok) {
+      setGeneralFeedback('已移除次仓库关联');
+    } else {
+      setGeneralError(useCrewStore.getState().errorBanner ?? '移除次仓库失败');
     }
   };
 
@@ -379,6 +466,136 @@ export function ProjectSettingsModal(): ReactElement {
                   <PixelIcon name="pin" size={12} />
                   <span>{project.pinned ? '已置顶 · 取消' : '置顶项目'}</span>
                 </button>
+              </div>
+
+              {/* 工作区默认隔离策略（新会话） */}
+              <div className="space-y-2 rounded-[6px] border-2 border-[var(--px-line)] bg-[var(--px-surface)] p-3">
+                <div className="font-bold text-[var(--px-ink)]">新会话工作区隔离策略</div>
+                <p className="text-[11px] text-[var(--px-muted)]">
+                  无论选择哪种默认方式，当同一仓库同时有 ≥ 2 个并发 Worker 写代码时，系统都会自动拉起临时子 Worktree 防冲突。
+                </p>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {(
+                    [
+                      {
+                        id: 'direct',
+                        title: '直改原仓库（本地联调推荐）',
+                        desc: '单 Worker 或跨仓库直接修改原目录，免合并摩擦',
+                      },
+                      {
+                        id: 'worktree',
+                        title: '每会话独立 Worktree',
+                        desc: '新建会话时创建独立分支与 Worktree，主工作区保持干净',
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const active = (project.worktreeIsolationMode ?? 'worktree') === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={savingGeneral}
+                        onClick={() => void handleIsolationChange(opt.id)}
+                        className={`rounded-[5px] border-2 p-2 text-left transition ${
+                          active
+                            ? 'border-[var(--px-maroon)] bg-[var(--px-bg)]'
+                            : 'border-[var(--px-line)] bg-white hover:border-[var(--px-border)]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1 font-bold text-[var(--px-ink)]">
+                          <span>{opt.title}</span>
+                          {active ? (
+                            <PixelIcon name="check" size={11} className="text-[var(--px-maroon)]" />
+                          ) : null}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-[var(--px-muted)]">{opt.desc}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 多仓库配置：可选次仓库列表 */}
+              <div className="space-y-2.5 rounded-[6px] border-2 border-[var(--px-line)] bg-[var(--px-surface)] p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-[var(--px-ink)]">
+                    关联次仓库（跨前后端协同 · {(project.secondaryRepos ?? []).length}）
+                  </span>
+                  <span className="px-chip px-chip--neutral">主仓库：primary</span>
+                </div>
+
+                {(project.secondaryRepos ?? []).length > 0 ? (
+                  <div className="space-y-1.5">
+                    {(project.secondaryRepos ?? []).map((sec) => (
+                      <div
+                        key={sec.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--px-line)] bg-[var(--px-bg)] px-2.5 py-1.5"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="px-chip px-chip--info font-mono">{sec.alias}</span>
+                            <span
+                              className={`px-chip ${
+                                sec.isGitRepo ? 'px-chip--success' : 'px-chip--neutral'
+                              }`}
+                            >
+                              {sec.isGitRepo ? 'Git' : '目录'}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--px-muted)]">
+                            {sec.rootPath}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={savingGeneral}
+                          onClick={() => void handleRemoveSecondaryRepo(sec.id)}
+                          className="px-btn px-btn--danger px-2 py-0.5 text-[11px]"
+                        >
+                          移除
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-[var(--px-muted)]">
+                    尚未绑定次仓库；如前后端分离，可在此添加 `frontend` / `shared` 等关联目录。
+                  </p>
+                )}
+
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-[120px_1fr_auto_auto]">
+                  <input
+                    value={secAliasInput}
+                    onChange={(event) => setSecAliasInput(event.target.value)}
+                    placeholder="别名 (frontend)"
+                    aria-label="次仓库别名"
+                    className="px-input font-mono text-[11px]"
+                  />
+                  <input
+                    value={secPathInput}
+                    onChange={(event) => setSecPathInput(event.target.value)}
+                    placeholder="次仓库绝对路径…"
+                    aria-label="次仓库路径"
+                    className="px-input font-mono text-[11px]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handlePickSecondaryDir()}
+                    disabled={pickingSecDir || savingGeneral}
+                    className="px-btn px-2.5 py-1 text-[11px]"
+                  >
+                    <PixelIcon name="folder" size={11} />
+                    <span>{pickingSecDir ? '选择中…' : '浏览'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleAddSecondaryRepo()}
+                    disabled={savingGeneral}
+                    className="px-btn px-btn--gold px-3 py-1 text-[11px]"
+                  >
+                    添加
+                  </button>
+                </div>
               </div>
 
               {generalFeedback !== null ? (

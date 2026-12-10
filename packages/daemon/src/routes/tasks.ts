@@ -3,6 +3,7 @@ import path from 'node:path';
 
 import {
   ApprovePlanRequestSchema,
+  CreateTaskPlanRequestSchema,
   CreateTaskRequestSchema,
   GenerateReportRequestSchema,
   HandoffNodeRequestSchema,
@@ -10,6 +11,7 @@ import {
   SendMessageRequestSchema,
   UpdateModeRequestSchema,
   UpdateTaskConfigRequestSchema,
+  UpdateTaskPlanRequestSchema,
   parseOrThrow,
   type Task,
 } from '@crewdesk/shared';
@@ -72,8 +74,10 @@ export function registerTaskRoutes(app: Hono, deps: TaskRouteDeps): void {
     }
 
     const taskId = randomUUID();
+    const isolationMode = existingProject?.worktreeIsolationMode ?? 'worktree';
     const prepared = await prepareTaskWorkspace(taskId, resolvedTargetDir, {
       dbHooks: existingProject?.worktreeHooks,
+      isolationMode,
     });
     const project = repos.ensureProject({
       rootPath: resolvedTargetDir,
@@ -90,6 +94,7 @@ export function registerTaskRoutes(app: Hono, deps: TaskRouteDeps): void {
       worktreePath: prepared.worktreePath,
       branchName: prepared.branchName,
       orchestrationMode: req.orchestrationMode,
+      teamSubMode: 'workflow',
       autoApprovePlan: req.autoApprovePlan,
       defaultEngineId: req.engineId,
       defaultModel: req.model ?? null,
@@ -140,8 +145,32 @@ export function registerTaskRoutes(app: Hono, deps: TaskRouteDeps): void {
     const events = repos.listEventsAfter(taskId, 0);
     const diff = await computeDiffSnapshot(task);
     const handoffs = repos.listHandoffs(taskId);
+    const plans = repos.listTaskPlans(taskId);
 
-    return c.json({ task, nodes, events, diff, handoffs });
+    return c.json({ task, nodes, events, diff, handoffs, plans });
+  });
+
+  app.get('/api/tasks/:id/plans', (c) => {
+    const taskId = c.req.param('id');
+    if (repos.getTask(taskId) === undefined) {
+      return c.json({ error: 'task_not_found', message: `任务 ${taskId} 不存在` }, 404);
+    }
+    return c.json({ plans: repos.listTaskPlans(taskId) });
+  });
+
+  app.post('/api/tasks/:id/plans', async (c) => {
+    const taskId = c.req.param('id');
+    const req = parseOrThrow(CreateTaskPlanRequestSchema, await c.req.json(), 'CreateTaskPlanRequest');
+    const plan = multiOrchestrator.planManager.createManualPlan(taskId, req);
+    return c.json({ plan }, 201);
+  });
+
+  app.patch('/api/tasks/:id/plans/:planId', async (c) => {
+    const taskId = c.req.param('id');
+    const planId = c.req.param('planId');
+    const req = parseOrThrow(UpdateTaskPlanRequestSchema, await c.req.json(), 'UpdateTaskPlanRequest');
+    const plan = multiOrchestrator.planManager.updatePlan(taskId, planId, req);
+    return c.json({ plan });
   });
 
   app.patch('/api/tasks/:id/mode', async (c) => {

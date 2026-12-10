@@ -149,7 +149,7 @@ function appendCrewdeskToExclude(gitCommonDir: string): void {
 export async function prepareTaskWorkspace(
   taskId: string,
   targetDir: string,
-  options?: { dbHooks?: WorktreeHooksConfig | null },
+  options?: { dbHooks?: WorktreeHooksConfig | null; isolationMode?: 'direct' | 'worktree' },
 ): Promise<WorkspacePrepareResult> {
   const detection = await detectGitRepo(targetDir);
 
@@ -163,6 +163,14 @@ export async function prepareTaskWorkspace(
   }
 
   const repoRoot = detection.repoRoot!;
+  if (options?.isolationMode === 'direct') {
+    return {
+      isGitRepo: true,
+      worktreePath: null,
+      branchName: null,
+      effectiveCwd: repoRoot,
+    };
+  }
   const gitCommonDir = detection.gitCommonDir!;
   const shortId = shortTaskId(taskId);
   const worktreePath = path.join(repoRoot, '.crewdesk', 'worktrees', `task-${shortId}`);

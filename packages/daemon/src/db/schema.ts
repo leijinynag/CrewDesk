@@ -32,6 +32,9 @@ CREATE TABLE IF NOT EXISTS projects (
   is_git_repo INTEGER NOT NULL,
   pinned INTEGER NOT NULL DEFAULT 0,
   worktree_hooks_json TEXT,
+  secondary_repos_json TEXT NOT NULL DEFAULT '[]',
+  worktree_isolation_mode TEXT NOT NULL DEFAULT 'worktree',
+  role_templates_json TEXT NOT NULL DEFAULT '[]',
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -45,6 +48,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   worktree_path TEXT,
   branch_name TEXT,
   orchestration_mode TEXT NOT NULL,
+  team_sub_mode TEXT NOT NULL DEFAULT 'workflow',
+  active_plan_id TEXT,
   auto_approve_plan INTEGER NOT NULL,
   default_engine_id TEXT NOT NULL,
   default_model TEXT,
@@ -56,6 +61,21 @@ CREATE TABLE IF NOT EXISTS tasks (
   report_path TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_plans (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  markdown_path TEXT NOT NULL,
+  markdown_content TEXT NOT NULL,
+  manifest_json TEXT,
+  status TEXT NOT NULL DEFAULT 'draft',
+  created_by_handle TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(task_id, seq)
 );
 
 CREATE TABLE IF NOT EXISTS task_nodes (
@@ -102,6 +122,7 @@ CREATE TABLE IF NOT EXISTS handoffs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_task_nodes_task_id ON task_nodes(task_id);
+CREATE INDEX IF NOT EXISTS idx_task_plans_task_seq ON task_plans(task_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_task_seq ON events(task_id, seq);
 CREATE INDEX IF NOT EXISTS idx_handoffs_task_id ON handoffs(task_id);
 `;

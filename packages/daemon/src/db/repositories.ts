@@ -9,6 +9,7 @@ import {
   NormalizedEventSchema,
   ProjectSchema,
   TaskNodeSchema,
+  TaskPlanSchema,
   TaskSchema,
   parseOrThrow,
   type EngineProfile,
@@ -18,6 +19,7 @@ import {
   type Project,
   type Task,
   type TaskNode,
+  type TaskPlan,
 } from '@crewdesk/shared';
 
 import type { CrewDatabase } from './database.js';
@@ -32,6 +34,7 @@ type SqlInputValue = null | number | bigint | string | NodeJS.ArrayBufferView;
 type ProjectPatch = Partial<Omit<Project, 'id' | 'rootPath'>>;
 type TaskPatch = Partial<Omit<Task, 'id'>>;
 type NodePatch = Partial<Omit<TaskNode, 'id'>>;
+type TaskPlanPatch = Partial<Omit<TaskPlan, 'id' | 'taskId' | 'seq'>>;
 type NormalizedEventInput = Omit<NormalizedEvent, 'seq' | 'timestamp'> & { timestamp?: number };
 
 /** 读取 NOT NULL 文本列；缺失或为 NULL 说明 Schema 已被破坏，直接抛出而非静默返回空串。 */
@@ -106,6 +109,15 @@ function mapProject(row: Record<string, SqlOutputValue>): Project {
         row.worktree_hooks_json === null || row.worktree_hooks_json === undefined
           ? null
           : parseJson(row.worktree_hooks_json),
+      secondaryRepos:
+        row.secondary_repos_json === null || row.secondary_repos_json === undefined
+          ? []
+          : parseJson(row.secondary_repos_json),
+      worktreeIsolationMode: nullableStr(row.worktree_isolation_mode) ?? 'worktree',
+      roleTemplates:
+        row.role_templates_json === null || row.role_templates_json === undefined
+          ? []
+          : parseJson(row.role_templates_json),
       createdAt: num(row.created_at),
       updatedAt: num(row.updated_at),
     },
@@ -127,6 +139,10 @@ function mapTask(row: Record<string, SqlOutputValue>): Task {
       worktreePath: nullableStr(row.worktree_path),
       branchName: nullableStr(row.branch_name),
       orchestrationMode: str(row.orchestration_mode),
+      teamSubMode: nullableStr(row.team_sub_mode) ?? 'workflow',
+      ...(row.active_plan_id === null || row.active_plan_id === undefined
+        ? {}
+        : { activePlanId: String(row.active_plan_id) }),
       autoApprovePlan: bool(row.auto_approve_plan),
       defaultEngineId: str(row.default_engine_id),
       defaultModel: nullableStr(row.default_model),
@@ -204,6 +220,29 @@ function mapHandoff(row: Record<string, SqlOutputValue>): HandoffBundle {
   );
 }
 
+function mapTaskPlan(row: Record<string, SqlOutputValue>): TaskPlan {
+  return parseOrThrow(
+    TaskPlanSchema,
+    {
+      id: str(row.id),
+      taskId: str(row.task_id),
+      seq: num(row.seq),
+      title: str(row.title),
+      markdownPath: str(row.markdown_path),
+      markdownContent: str(row.markdown_content),
+      manifest:
+        row.manifest_json === null || row.manifest_json === undefined
+          ? null
+          : parseJson(row.manifest_json),
+      status: str(row.status),
+      createdByHandle: str(row.created_by_handle),
+      createdAt: num(row.created_at),
+      updatedAt: num(row.updated_at),
+    },
+    'TaskPlan',
+  );
+}
+
 function taskPatchToAssignments(patch: TaskPatch): { assignments: string[]; params: SqlInputValue[] } {
   const assignments: string[] = [];
   const params: SqlInputValue[] = [];
@@ -235,6 +274,14 @@ function taskPatchToAssignments(patch: TaskPatch): { assignments: string[]; para
   if (patch.orchestrationMode !== undefined) {
     assignments.push('orchestration_mode = ?');
     params.push(patch.orchestrationMode);
+  }
+  if (patch.teamSubMode !== undefined) {
+    assignments.push('team_sub_mode = ?');
+    params.push(patch.teamSubMode);
+  }
+  if (patch.activePlanId !== undefined) {
+    assignments.push('active_plan_id = ?');
+    params.push(patch.activePlanId);
   }
   if (patch.autoApprovePlan !== undefined) {
     assignments.push('auto_approve_plan = ?');
@@ -453,8 +500,10 @@ export class CrewRepositories {
     this.db.raw
       .prepare(
         `INSERT INTO projects (
-          id, name, root_path, is_git_repo, pinned, worktree_hooks_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, name, root_path, is_git_repo, pinned, worktree_hooks_json,
+          secondary_repos_json, worktree_isolation_mode, role_templates_json,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         validated.id,
@@ -463,6 +512,9 @@ export class CrewRepositories {
         validated.isGitRepo ? 1 : 0,
         validated.pinned ? 1 : 0,
         validated.worktreeHooks === null ? null : JSON.stringify(validated.worktreeHooks),
+        JSON.stringify(validated.secondaryRepos ?? []),
+        validated.worktreeIsolationMode ?? 'worktree',
+        JSON.stringify(validated.roleTemplates ?? []),
         validated.createdAt,
         validated.updatedAt,
       );
@@ -489,6 +541,9 @@ export class CrewRepositories {
       isGitRepo: input.isGitRepo,
       pinned: false,
       worktreeHooks: null,
+      secondaryRepos: [],
+      worktreeIsolationMode: 'worktree',
+      roleTemplates: [],
       createdAt: now,
       updatedAt: now,
     });
@@ -518,6 +573,18 @@ export class CrewRepositories {
     if (validated.worktreeHooks !== undefined) {
       assignments.push('worktree_hooks_json = ?');
       params.push(validated.worktreeHooks === null ? null : JSON.stringify(validated.worktreeHooks));
+    }
+    if (validated.secondaryRepos !== undefined) {
+      assignments.push('secondary_repos_json = ?');
+      params.push(JSON.stringify(validated.secondaryRepos));
+    }
+    if (validated.worktreeIsolationMode !== undefined) {
+      assignments.push('worktree_isolation_mode = ?');
+      params.push(validated.worktreeIsolationMode);
+    }
+    if (validated.roleTemplates !== undefined) {
+      assignments.push('role_templates_json = ?');
+      params.push(JSON.stringify(validated.roleTemplates));
     }
     if (validated.createdAt !== undefined) {
       assignments.push('created_at = ?');
@@ -570,9 +637,10 @@ export class CrewRepositories {
       .prepare(
         `INSERT INTO tasks (
           id, project_id, title, target_dir, is_git_repo, worktree_path, branch_name,
-          orchestration_mode, auto_approve_plan, default_engine_id, default_model,
+          orchestration_mode, team_sub_mode, active_plan_id, auto_approve_plan,
+          default_engine_id, default_model,
           status, plan_json, config_json, fallback_chain_json, review_json, report_path, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         validated.id,
@@ -583,6 +651,8 @@ export class CrewRepositories {
         validated.worktreePath,
         validated.branchName,
         validated.orchestrationMode,
+        validated.teamSubMode ?? 'workflow',
+        validated.activePlanId ?? null,
         validated.autoApprovePlan ? 1 : 0,
         validated.defaultEngineId,
         validated.defaultModel,
@@ -784,5 +854,103 @@ export class CrewRepositories {
       .prepare('SELECT * FROM handoffs WHERE task_id = ? AND node_id = ? ORDER BY created_at ASC')
       .all(taskId, nodeId);
     return rows.map((row) => mapHandoff(row));
+  }
+
+  // ------------------------------------------------------------------
+  // TaskPlans（单会话多份 PLAN.md 版本化记录）
+  // ------------------------------------------------------------------
+
+  listTaskPlans(taskId: string): TaskPlan[] {
+    const rows = this.db.raw
+      .prepare('SELECT * FROM task_plans WHERE task_id = ? ORDER BY seq ASC')
+      .all(taskId);
+    return rows.map((row) => mapTaskPlan(row));
+  }
+
+  getTaskPlan(planId: string): TaskPlan | undefined {
+    const row = this.db.raw.prepare('SELECT * FROM task_plans WHERE id = ?').get(planId);
+    return row === undefined ? undefined : mapTaskPlan(row);
+  }
+
+  nextTaskPlanSeq(taskId: string): number {
+    const row = this.db.raw
+      .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM task_plans WHERE task_id = ?')
+      .get(taskId) as { max_seq: unknown } | undefined;
+    return Number(row?.max_seq ?? 0) + 1;
+  }
+
+  createTaskPlan(plan: TaskPlan): TaskPlan {
+    const validated = parseOrThrow(TaskPlanSchema, plan, 'TaskPlan');
+    this.db.raw
+      .prepare(
+        `INSERT INTO task_plans (
+          id, task_id, seq, title, markdown_path, markdown_content,
+          manifest_json, status, created_by_handle, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        validated.id,
+        validated.taskId,
+        validated.seq,
+        validated.title,
+        validated.markdownPath,
+        validated.markdownContent,
+        validated.manifest === null ? null : JSON.stringify(validated.manifest),
+        validated.status,
+        validated.createdByHandle,
+        validated.createdAt,
+        validated.updatedAt,
+      );
+    return validated;
+  }
+
+  updateTaskPlan(planId: string, patch: TaskPlanPatch): TaskPlan | undefined {
+    const validated = parseOrThrow(
+      TaskPlanSchema.omit({ id: true, taskId: true, seq: true }).partial(),
+      patch,
+      'TaskPlanPatch',
+    );
+    const assignments: string[] = [];
+    const params: SqlInputValue[] = [];
+
+    if (validated.title !== undefined) {
+      assignments.push('title = ?');
+      params.push(validated.title);
+    }
+    if (validated.markdownPath !== undefined) {
+      assignments.push('markdown_path = ?');
+      params.push(validated.markdownPath);
+    }
+    if (validated.markdownContent !== undefined) {
+      assignments.push('markdown_content = ?');
+      params.push(validated.markdownContent);
+    }
+    if (validated.manifest !== undefined) {
+      assignments.push('manifest_json = ?');
+      params.push(validated.manifest === null ? null : JSON.stringify(validated.manifest));
+    }
+    if (validated.status !== undefined) {
+      assignments.push('status = ?');
+      params.push(validated.status);
+    }
+    if (validated.createdByHandle !== undefined) {
+      assignments.push('created_by_handle = ?');
+      params.push(validated.createdByHandle);
+    }
+    if (validated.createdAt !== undefined) {
+      assignments.push('created_at = ?');
+      params.push(validated.createdAt);
+    }
+    if (validated.updatedAt !== undefined) {
+      assignments.push('updated_at = ?');
+      params.push(validated.updatedAt);
+    }
+
+    if (assignments.length === 0) return this.getTaskPlan(planId);
+    const result = this.db.raw
+      .prepare(`UPDATE task_plans SET ${assignments.join(', ')} WHERE id = ?`)
+      .run(...params, planId);
+    if (Number(result.changes) === 0) return undefined;
+    return this.getTaskPlan(planId);
   }
 }

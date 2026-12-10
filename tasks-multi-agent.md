@@ -10,14 +10,14 @@
 **阶段目标**：保留并升级现有默认工作流模式（`Planner -> Worker -> Reviewer`）：项目支持“1 主仓库 + N 次仓库”与按需 Worktree 隔离（同仓库活跃 Worker < 2 免子 Worktree）；各 CLI 适配器接入原生 Plan Mode 产出完整 `PLAN.md` 文档并支持单会话多份 Plan；Worker 获得完整架构上下文与上游真实变更摘要，合并后自动跑 `verifyCommands` 硬门禁。
 
 ### 1.1 多仓库项目工作区与按需隔离引擎
-- [ ] **MA-1-01 扩展共享协议与数据库多仓库/角色模板/Plan 基础表结构**
+- [x] **MA-1-01 扩展共享协议与数据库多仓库/角色模板/Plan 基础表结构**
   - **依赖**：无
   - **范围**：
     - 在 `packages/shared/src/protocol.ts` 新增 `SecondaryRepoSchema`、`WorktreeIsolationModeSchema`、`CrewRoleTemplateSchema`、`TaskPlanStatusSchema`、`PlanDispatchSubtaskSchema`、`TaskPlanSchema` 及 `TeamSubModeSchema`（`'workflow' | 'group_chat'`）。
     - 在 `packages/daemon/src/db/schema.ts`、`database.ts`、`repositories.ts` 完成幂等迁移：`projects` 表新增 `secondary_repos_json`、`worktree_isolation_mode`、`role_templates_json`；`tasks` 表新增 `team_sub_mode`、`active_plan_id`；新建 `task_plans` 表与完整 CRUD。
   - **验收标准**：存量 SQLite 数据库无缝升级无报错；新协议与 `task_plans` CRUD 单测全绿。
 
-- [ ] **MA-1-02 实现多仓库配置接口与 `RepoConcurrencyGuard` 按需隔离调度**
+- [x] **MA-1-02 实现多仓库配置接口与 `RepoConcurrencyGuard` 按需隔离调度**
   - **依赖**：`MA-1-01`
   - **范围**：
     - 扩展 `PATCH /api/projects/:id` 支持增删次仓库（校验目录存在并自动检测 `isGitRepo`）与切换 `worktreeIsolationMode`（默认 `'direct'`，可选 `'worktree'`）。
@@ -26,14 +26,14 @@
   - **验收标准**：新增 `repoConcurrency.test.ts`，覆盖跨仓库并发免子 Worktree、单仓库单 Worker 免子 Worktree、单仓库并发 ≥ 2 自动拉子 Worktree 并合并三种路径。
 
 ### 1.2 原生 Plan Mode 与多份 `PLAN.md` 引擎
-- [ ] **MA-1-03 统一 CLI 适配器原生 Plan / Readonly 模式参数映射**
+- [x] **MA-1-03 统一 CLI 适配器原生 Plan / Readonly 模式参数映射**
   - **依赖**：`MA-1-01`
   - **范围**：
     - 扩展 `AgentRunOptions.executionMode`（`'auto' | 'plan' | 'readonly'`）并统一接入：`agy`（`--mode plan`）、`claude`（`--permission-mode plan`）、`codex`（`--sandbox read-only`）、`pi`（只读调研系统约束）。
     - 对不识别新 flag 的旧版 CLI 实现受控错误探测与提示词降级回退。
   - **验收标准**：适配器参数拼装与降级单测全绿，确保规划期不会误改业务代码。
 
-- [ ] **MA-1-04 实现 `PlanManager` 与会话级多份 `PLAN.md` REST 接口**
+- [x] **MA-1-04 实现 `PlanManager` 与会话级多份 `PLAN.md` REST 接口**
   - **依赖**：`MA-1-01`, `MA-1-03`
   - **范围**：
     - 新增 `packages/daemon/src/orchestrator/planManager.ts`：解析 Boss 输出的完整工程级 Markdown 正文 + 末尾 `crewdesk-manifest` JSON 块，自动落盘 `.crewdesk/plans/<taskId>/plan-NN-<slug>.md` 并持久化到 `task_plans` 表；支持同一会话连续产出 Plan #1 / Plan #2 / Plan #3。
@@ -42,7 +42,7 @@
   - **验收标准**：新增 `planManager.test.ts`，覆盖多份 Plan 编号递增、Markdown+Manifest 提取、在线编辑回写磁盘与非法 Manifest 重试纠错。
 
 ### 1.3 富上下文交接、验证硬门禁与 `Plans (N)` 抽屉
-- [ ] **MA-1-05 升级 `DagScheduler` 富上下文交接、并发上限与 `verifyCommands` 硬门禁**
+- [x] **MA-1-05 升级 `DagScheduler` 富上下文交接、并发上限与 `verifyCommands` 硬门禁**
   - **依赖**：`MA-1-02`, `MA-1-04`
   - **范围**：
     - 升级 `dagScheduler.ts` 中 `buildWorkerPrompt`：注入 `PLAN.md` 绝对路径、全局架构摘要、对应章节正文、同波次其他 Worker 文件所有权边界，以及前置 Wave 真实 `git diff --stat` 与产出摘要。
@@ -50,7 +50,7 @@
     - 波次合并完成后在对应仓库真实执行 `verifyCommands`（支持 `AbortSignal` 与超时进程组清理），将退出码与报错日志广播至 SSE 并喂给 `ReviewRunner`（门禁失败禁止 Reviewer 直接 `PASS`）。
   - **验收标准**：更新并补充 `dagScheduler.test.ts` 与 `multiOrchestrator.test.ts`，验证富上下文注入、并发池限制与 `verifyCommands` 失败拦截 PASS 触发返工。
 
-- [ ] **MA-1-06 前端 `Plans (N)` 抽屉、Markdown 审批编辑与阶段 1 E2E 验收**
+- [x] **MA-1-06 前端 `Plans (N)` 抽屉、Markdown 审批编辑与阶段 1 E2E 验收**
   - **依赖**：`MA-1-04`, `MA-1-05`
   - **范围**：
     - 新增 `PlansDrawer.tsx` 并在 `TopBar.tsx` 挂载 `Plans (N)` 入口：展示本会话全部 Plan 列表与状态徽章，支持 Markdown 预览与源码编辑保存。

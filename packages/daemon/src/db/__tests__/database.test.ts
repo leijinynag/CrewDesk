@@ -22,6 +22,7 @@ function makeTask(overrides: Partial<Task> = {}): Task {
     worktreePath: null,
     branchName: null,
     orchestrationMode: 'single',
+    teamSubMode: 'workflow',
     autoApprovePlan: false,
     defaultEngineId: 'pi',
     defaultModel: null,
@@ -275,6 +276,133 @@ describe('CrewDatabase 与 CrewRepositories', () => {
       // 再初始化一次仍保持幂等，不重复执行 DDL、不丢数据。
       db.initialize();
       expect(repos.getTask(task.id)?.multiAgentConfig).toEqual(multiAgentConfig);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('旧版 projects/tasks 幂等升级多仓库与团队子模式列，且支持多份 task_plans 版本化 CRUD', () => {
+    const raw = new DatabaseSync(':memory:');
+    raw.exec(`
+      CREATE TABLE projects (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        root_path TEXT NOT NULL UNIQUE,
+        is_git_repo INTEGER NOT NULL,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        worktree_hooks_json TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE tasks (
+        id TEXT PRIMARY KEY,
+        project_id TEXT,
+        title TEXT NOT NULL,
+        target_dir TEXT NOT NULL,
+        is_git_repo INTEGER NOT NULL,
+        worktree_path TEXT,
+        branch_name TEXT,
+        orchestration_mode TEXT NOT NULL,
+        auto_approve_plan INTEGER NOT NULL,
+        default_engine_id TEXT NOT NULL,
+        default_model TEXT,
+        status TEXT NOT NULL,
+        plan_json TEXT,
+        report_path TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+
+    const db = new CrewDatabase(raw, ':memory:');
+    const repos = new CrewRepositories(db);
+    try {
+      db.initialize();
+      const projectCols = raw
+        .prepare('PRAGMA table_info(projects)')
+        .all()
+        .map((row) => String((row as { name: unknown }).name));
+      expect(projectCols).toEqual(
+        expect.arrayContaining(['secondary_repos_json', 'worktree_isolation_mode', 'role_templates_json']),
+      );
+
+      const proj = repos.ensureProject({ rootPath: '/tmp/main-repo', isGitRepo: true, name: 'main-repo' });
+      const updatedProj = repos.updateProject(proj.id, {
+        secondaryRepos: [{ id: 'sec-1', alias: 'frontend', rootPath: '/tmp/web-repo', isGitRepo: true }],
+        worktreeIsolationMode: 'direct',
+        roleTemplates: [
+          {
+            id: 'role-fe',
+            handle: 'frontend',
+            displayName: 'Frontend Dev',
+            engineId: 'claude',
+            model: null,
+            repoAlias: 'frontend',
+            writable: true,
+            systemPrompt: '专注前端',
+            skillPaths: [],
+          },
+        ],
+      });
+      expect(updatedProj?.secondaryRepos).toHaveLength(1);
+      expect(updatedProj?.worktreeIsolationMode).toBe('direct');
+      expect(updatedProj?.roleTemplates?.[0]?.handle).toBe('frontend');
+
+      const task = repos.createTask(
+        makeTask({ id: 'task-plans-1', projectId: proj.id, teamSubMode: 'workflow', activePlanId: null }),
+      );
+      expect(repos.nextTaskPlanSeq(task.id)).toBe(1);
+      const p1 = repos.createTaskPlan({
+        id: 'plan-1',
+        taskId: task.id,
+        seq: 1,
+        title: '第一版设计方案',
+        markdownPath: '/tmp/main-repo/.crewdesk/plans/task-plans-1/plan-01.md',
+        markdownContent: '# 第一版设计方案\n\n详细设计',
+        manifest: null,
+        status: 'draft',
+        createdByHandle: 'boss',
+        createdAt: 10,
+        updatedAt: 10,
+      });
+      expect(p1.seq).toBe(1);
+      expect(repos.nextTaskPlanSeq(task.id)).toBe(2);
+      const p2 = repos.createTaskPlan({
+        id: 'plan-2',
+        taskId: task.id,
+        seq: 2,
+        title: '第二版修订方案',
+        markdownPath: '/tmp/main-repo/.crewdesk/plans/task-plans-1/plan-02.md',
+        markdownContent: '# 第二版修订方案\n\n更新接口契约',
+        manifest: {
+          complexity: 'medium',
+          skipReview: false,
+          subtasks: [
+            {
+              id: 's1',
+              title: '前端页面',
+              ownerHandle: 'frontend',
+              repoAlias: 'frontend',
+              planSection: '## 前端',
+              brief: '实现登录页',
+              expectedFiles: ['src/Login.tsx'],
+              dependsOn: [],
+              verifyCommands: ['pnpm test'],
+            },
+          ],
+          acceptanceCriteria: ['页面可登录'],
+        },
+        status: 'approved',
+        createdByHandle: 'boss',
+        createdAt: 20,
+        updatedAt: 20,
+      });
+      expect(p2.manifest?.subtasks[0]?.repoAlias).toBe('frontend');
+      expect(repos.listTaskPlans(task.id).map((p) => p.seq)).toEqual([1, 2]);
+      expect(repos.updateTaskPlan('plan-1', { status: 'superseded' })?.status).toBe('superseded');
+
+      repos.deleteTask(task.id);
+      expect(repos.listTaskPlans(task.id)).toHaveLength(0);
     } finally {
       db.close();
     }

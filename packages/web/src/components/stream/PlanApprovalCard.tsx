@@ -9,8 +9,10 @@ import { PixelIcon } from '../ui/PixelIcon';
 
 export function PlanApprovalCard({ task }: { task: Task }): ReactElement | null {
   const engines = useCrewStore((state) => state.engines);
+  const plansByTask = useCrewStore((state) => state.plansByTask);
   const approvingPlan = useCrewStore((state) => state.approvingPlan);
   const approveTaskPlan = useCrewStore((state) => state.approveTaskPlan);
+  const openPlansDrawer = useCrewStore((state) => state.openPlansDrawer);
 
   const [subtaskEngineOverrides, setSubtaskEngineOverrides] = useState<Record<string, string>>({});
   const [autoApprovePlan, setAutoApprovePlan] = useState(task.autoApprovePlan);
@@ -76,15 +78,31 @@ export function PlanApprovalCard({ task }: { task: Task }): ReactElement | null 
   };
 
   const complexityMeta = COMPLEXITY_META[plan.complexity];
+  const plans = plansByTask[task.id] ?? [];
+  const activePlanDoc =
+    plans.find((item) => item.id === task.activePlanId) ?? plans[0] ?? null;
 
   return (
     <div className="px-panel border-[var(--px-maroon)] p-3">
-      <div className="flex items-center justify-between gap-2 border-b border-[var(--px-line)] pb-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--px-line)] pb-2">
         <div className="flex items-center gap-2">
           <PixelIcon name="clipboard" size={14} className="text-[var(--px-maroon)]" />
           <span className="text-xs font-extrabold text-[var(--px-maroon)]">执行方案</span>
           <span className={chipClassForTone(complexityMeta.tone)}>{complexityMeta.label}</span>
+          {activePlanDoc !== null ? (
+            <span className="font-mono text-[10px] text-[var(--px-muted)]">
+              #{activePlanDoc.seq} · {activePlanDoc.markdownPath.split('/').slice(-2).join('/')}
+            </span>
+          ) : null}
         </div>
+        <button
+          type="button"
+          onClick={openPlansDrawer}
+          className="px-btn py-0.5 text-[11px]"
+        >
+          <PixelIcon name="edit" size={11} />
+          <span>查看/编辑完整 PLAN.md</span>
+        </button>
       </div>
 
       <div className="mt-2.5 space-y-2.5">
@@ -112,6 +130,9 @@ export function PlanApprovalCard({ task }: { task: Task }): ReactElement | null 
                       <span className="ml-1.5">{subtask.title}</span>
                     </div>
                     <div className="mt-1 flex flex-wrap items-center gap-1">
+                      <span className="px-chip px-chip--info">
+                        @{subtask.repoAlias ?? 'primary'}
+                      </span>
                       {subtask.dependsOn.length === 0 ? (
                         <span className="px-chip px-chip--success">并行</span>
                       ) : (

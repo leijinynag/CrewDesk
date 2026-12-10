@@ -174,13 +174,13 @@ function slugify(input: string): string {
  * - Wave 2 的 sub-worktree 若从 `task.branchName`（即 HEAD）创建，会丢失 Wave 1 产出；
  * - 因此需要把主 worktree 的 tracked diff 通过 `git apply` 重放，并把未跟踪文件复制过去。
  */
-async function inheritUncommittedState(task: Task, destWorktreePath: string): Promise<void> {
-  const entries = await listChangedEntries(task.worktreePath!);
+async function inheritUncommittedState(baseWorkspaceDir: string, destWorktreePath: string): Promise<void> {
+  const entries = await listChangedEntries(baseWorkspaceDir);
   if (entries.length === 0) return;
 
-  const trackedDiff = await execGit(['diff', 'HEAD', '--binary'], task.worktreePath!);
+  const trackedDiff = await execGit(['diff', 'HEAD', '--binary'], baseWorkspaceDir);
   if (trackedDiff.code !== 0) {
-    throw new Error(`读取任务主 worktree 未提交 diff 失败: ${trackedDiff.stderr.trim() || trackedDiff.stdout.trim()}`);
+    throw new Error(`读取基础工作区未提交 diff 失败: ${trackedDiff.stderr.trim() || trackedDiff.stdout.trim()}`);
   }
 
   if (trackedDiff.stdout.trim().length > 0) {
@@ -193,7 +193,7 @@ async function inheritUncommittedState(task: Task, destWorktreePath: string): Pr
   for (const entry of entries) {
     if (entry.x !== '?' || entry.y !== '?') continue;
 
-    const source = path.join(task.worktreePath!, entry.filePath);
+    const source = path.join(baseWorkspaceDir, entry.filePath);
     const target = path.join(destWorktreePath, entry.filePath);
     if (!fs.existsSync(source) || fs.statSync(source).isDirectory()) continue;
 
@@ -245,18 +245,24 @@ async function buildCleanPatch(worktreePath: string, filePath: string, baseline:
 export async function createWorkerSubWorktree(
   task: Task,
   subtaskId: string,
-  options?: { dbHooks?: WorktreeHooksConfig | null },
+  options?: { dbHooks?: WorktreeHooksConfig | null; targetRepoDir?: string },
 ): Promise<SubWorktreeHandle> {
-  if (!task.isGitRepo || task.worktreePath === null || task.branchName === null) {
-    throw new Error('仅 Git 仓库任务支持创建子 Worktree');
-  }
-
-  const detection = await detectGitRepo(task.targetDir);
+  const probeDir = options?.targetRepoDir ?? task.targetDir;
+  const detection = await detectGitRepo(probeDir);
   if (!detection.isGitRepo) {
-    throw new Error('目标目录不是 Git 仓库，无法创建子 Worktree');
+    throw new Error(`目标目录不是 Git 仓库，无法创建子 Worktree: ${probeDir}`);
   }
 
   const repoRoot = detection.repoRoot!;
+  const baseWorkspaceDir =
+    options?.targetRepoDir !== undefined
+      ? repoRoot
+      : (task.worktreePath ?? repoRoot);
+  const baseBranchRef =
+    options?.targetRepoDir !== undefined
+      ? 'HEAD'
+      : (task.branchName ?? 'HEAD');
+
   const shortId = shortTaskId(task.id);
   const subSlug = slugify(subtaskId);
   const rand4 = crypto.randomBytes(2).toString('hex');
@@ -271,7 +277,7 @@ export async function createWorkerSubWorktree(
   fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
 
   const addResult = await execGit(
-    ['worktree', 'add', '-b', branchName, worktreePath, task.branchName],
+    ['worktree', 'add', '-b', branchName, worktreePath, baseBranchRef],
     repoRoot,
   );
   if (addResult.code !== 0) {
@@ -294,7 +300,7 @@ export async function createWorkerSubWorktree(
     });
   }
 
-  await inheritUncommittedState(task, worktreePath);
+  await inheritUncommittedState(baseWorkspaceDir, worktreePath);
 
   const baselineHashes = await computeBaselineHashes(worktreePath);
   const handle: SubWorktreeHandle = {
@@ -426,12 +432,15 @@ function buildConflictContent(existing: Buffer, incoming: Buffer, subtaskId: str
  *   而不是直接失败；这能保留所有 Worker 的产出供 Boss 消解。
  * 为什么全程零 commit：只改工作区文件，绝不调用 `git commit`。
  */
-export async function mergeWorkerDeltasIntoTask(task: Task, deltas: WorkerDelta[]): Promise<MergeWorkersResult> {
-  if (task.worktreePath === null) {
-    throw new Error('任务缺少主 worktree，无法合并 Worker 增量');
+export async function mergeWorkerDeltasIntoTask(
+  task: Task,
+  deltas: WorkerDelta[],
+  targetDirOverride?: string,
+): Promise<MergeWorkersResult> {
+  const cwd = targetDirOverride ?? task.worktreePath;
+  if (cwd === null) {
+    throw new Error('任务缺少目标合并目录，无法合并 Worker 增量');
   }
-
-  const cwd = task.worktreePath;
   const mergedFiles: string[] = [];
   const conflictedFiles = new Set<string>();
 

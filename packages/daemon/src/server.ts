@@ -20,6 +20,7 @@ import { UnsafeWorktreePruneError } from './git/projectGitInfo.js';
 import { BossPlanner, InvalidPlanStateError } from './orchestrator/bossPlanner.js';
 import { DagScheduler } from './orchestrator/dagScheduler.js';
 import { HandoffService, NodeNotFoundError } from './orchestrator/handoffService.js';
+import { PlanManager, TaskPlanNotFoundError } from './orchestrator/planManager.js';
 import { MultiAgentOrchestrator } from './orchestrator/multiOrchestrator.js';
 import { PlanValidationError } from './orchestrator/planParser.js';
 import { ReviewRunner, ReviewValidationError } from './orchestrator/reviewer.js';
@@ -113,11 +114,12 @@ export function createDaemonApp(deps: DaemonAppDeps): Hono {
   const processManager = deps.processManager ?? new ProcessManager();
   const registry = deps.registry ?? new EngineRegistry(processManager);
   const diffWatcher = deps.diffWatcher ?? new DiffWatcherManager(eventBus);
+  const planManager = new PlanManager({ repos });
   const singleRunner =
     deps.singleRunner ?? new SingleAgentRunner({ repos, eventBus, registry, processManager, diffWatcher });
   const dagScheduler =
     deps.dagScheduler ??
-    new DagScheduler({ repos, eventBus, registry, processManager, diffWatcher });
+    new DagScheduler({ repos, eventBus, registry, processManager, diffWatcher, planManager });
   const reviewRunner =
     deps.reviewRunner ?? new ReviewRunner({ repos, eventBus, registry, processManager });
 
@@ -139,6 +141,7 @@ export function createDaemonApp(deps: DaemonAppDeps): Hono {
       bossPlanner,
       dagScheduler,
       reviewRunner,
+      planManager,
     });
   } else {
     // 默认路径：由 MultiAgentOrchestrator 创建并接管 bossPlanner，Plan 批准后自动闭环。
@@ -150,6 +153,7 @@ export function createDaemonApp(deps: DaemonAppDeps): Hono {
       diffWatcher,
       dagScheduler,
       reviewRunner,
+      planManager,
     });
     bossPlanner = multiOrchestrator.bossPlanner;
   }
@@ -244,6 +248,10 @@ export function createDaemonApp(deps: DaemonAppDeps): Hono {
 
     if (error instanceof NodeNotFoundError) {
       return c.json({ error: 'node_not_found', message: error.message }, 404);
+    }
+
+    if (error instanceof TaskPlanNotFoundError) {
+      return c.json({ error: 'plan_not_found', message: error.message }, 404);
     }
 
     if (error instanceof TaskBusyError) {

@@ -32,6 +32,7 @@ export class CrewDatabase {
     this.raw.exec('PRAGMA foreign_keys = ON;');
     this.raw.exec(SCHEMA_SQL);
     this.migrateEngineProfilesTable();
+    this.migrateProjectsTable();
     this.migrateTasksTable();
     this.backfillProjectsFromTasks();
     this.seedDefaultEngines();
@@ -80,6 +81,23 @@ export class CrewDatabase {
     }
   }
 
+  private migrateProjectsTable(): void {
+    const rows = this.raw.prepare('PRAGMA table_info(projects)').all();
+    const columns = new Set(rows.map((row) => String((row as { name: unknown }).name)));
+
+    if (!columns.has('secondary_repos_json')) {
+      this.raw.exec("ALTER TABLE projects ADD COLUMN secondary_repos_json TEXT NOT NULL DEFAULT '[]';");
+    }
+    if (!columns.has('worktree_isolation_mode')) {
+      this.raw.exec(
+        "ALTER TABLE projects ADD COLUMN worktree_isolation_mode TEXT NOT NULL DEFAULT 'worktree';",
+      );
+    }
+    if (!columns.has('role_templates_json')) {
+      this.raw.exec("ALTER TABLE projects ADD COLUMN role_templates_json TEXT NOT NULL DEFAULT '[]';");
+    }
+  }
+
   private migrateTasksTable(): void {
     const rows = this.raw.prepare('PRAGMA table_info(tasks)').all();
     const columns = new Set(rows.map((row) => String((row as { name: unknown }).name)));
@@ -89,6 +107,12 @@ export class CrewDatabase {
     }
     // 索引必须在列迁移完成之后创建，否则升级旧库时 CREATE INDEX 会因缺少 project_id 报错。
     this.raw.exec('CREATE INDEX IF NOT EXISTS idx_tasks_project_id ON tasks(project_id);');
+    if (!columns.has('team_sub_mode')) {
+      this.raw.exec("ALTER TABLE tasks ADD COLUMN team_sub_mode TEXT NOT NULL DEFAULT 'workflow';");
+    }
+    if (!columns.has('active_plan_id')) {
+      this.raw.exec('ALTER TABLE tasks ADD COLUMN active_plan_id TEXT;');
+    }
     if (!columns.has('config_json')) {
       this.raw.exec('ALTER TABLE tasks ADD COLUMN config_json TEXT;');
     }

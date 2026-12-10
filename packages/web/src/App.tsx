@@ -5,6 +5,7 @@ import { DiffDrawer } from './components/DiffDrawer';
 import { CommandPaletteModal } from './components/modals/CommandPaletteModal';
 import { ContextSwitchModal } from './components/modals/ContextSwitchModal';
 import { HandoffModal } from './components/modals/HandoffModal';
+import { PlansDrawer } from './components/modals/PlansDrawer';
 import { ProjectSettingsModal } from './components/modals/ProjectSettingsModal';
 import { ReportPreviewModal } from './components/modals/ReportPreviewModal';
 import { TeamConfigModal } from './components/modals/TeamConfigModal';
@@ -112,6 +113,7 @@ export default function App(): ReactElement {
       <ContextSwitchModal />
       <HandoffModal />
       <ReportPreviewModal />
+      <PlansDrawer />
       <CommandPaletteModal />
     </div>
   );

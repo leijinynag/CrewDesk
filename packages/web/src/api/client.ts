@@ -1,6 +1,7 @@
 import {
   ApprovePlanRequestSchema,
   CreateProjectRequestSchema,
+  CreateTaskPlanRequestSchema,
   CreateTaskRequestSchema,
   DiffSnapshotSchema,
   EngineProfileSchema,
@@ -22,13 +23,18 @@ import {
   PruneWorktreeRequestSchema,
   SendMessageRequestSchema,
   TaskNodeSchema,
+  TaskPlanResponseSchema,
+  TaskPlanSchema,
+  TaskPlansResponseSchema,
   TaskSchema,
   UpdateModeRequestSchema,
   UpdateProjectRequestSchema,
   UpdateTaskConfigRequestSchema,
+  UpdateTaskPlanRequestSchema,
   parseOrThrow,
   type ApprovePlanRequest,
   type CreateProjectRequest,
+  type CreateTaskPlanRequest,
   type CreateTaskRequest,
   type DiffSnapshot,
   type EngineProfile,
@@ -51,8 +57,10 @@ import {
   type SendMessageRequest,
   type Task,
   type TaskNode,
+  type TaskPlan,
   type UpdateProjectRequest,
   type UpdateTaskConfigRequest,
+  type UpdateTaskPlanRequest,
 } from '@crewdesk/shared';
 import { z } from 'zod';
 
@@ -106,6 +114,7 @@ const TaskDetailResponseSchema = z.object({
   events: z.array(NormalizedEventSchema),
   diff: DiffSnapshotSchema,
   handoffs: z.array(HandoffBundleSchema).optional(),
+  plans: z.array(TaskPlanSchema).optional(),
 });
 const SendMessageResponseSchema = z.object({ task: TaskSchema, node: TaskNodeSchema });
 const StopResponseSchema = z.object({ ok: z.literal(true), stopped: z.boolean() });
@@ -127,6 +136,7 @@ export interface TaskDetailResponse {
   events: NormalizedEvent[];
   diff: DiffSnapshot;
   handoffs?: HandoffBundle[];
+  plans?: TaskPlan[];
 }
 
 export interface SendMessageResponse {
@@ -439,5 +449,44 @@ export function openExternalPath(req: OpenExternalRequest): Promise<OpenExternal
     { method: 'POST', body: JSON.stringify(parsed) },
     OpenExternalResponseSchema,
     'OpenExternalResponse',
+  );
+}
+
+/** 列出当前会话下全部版本化 PLAN.md 文档。 */
+export function fetchTaskPlans(taskId: string): Promise<{ plans: TaskPlan[] }> {
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}/plans`,
+    { method: 'GET' },
+    TaskPlansResponseSchema,
+    'TaskPlansResponse',
+  );
+}
+
+/** 在当前会话下新建一版 PLAN.md 文档。 */
+export function createTaskPlan(
+  taskId: string,
+  req: CreateTaskPlanRequest,
+): Promise<{ plan: TaskPlan }> {
+  const parsed = CreateTaskPlanRequestSchema.parse(req);
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}/plans`,
+    { method: 'POST', body: JSON.stringify(parsed) },
+    TaskPlanResponseSchema,
+    'TaskPlanResponse',
+  );
+}
+
+/** 更新或设为激活某一版 PLAN.md 文档。 */
+export function updateTaskPlan(
+  taskId: string,
+  planId: string,
+  req: UpdateTaskPlanRequest,
+): Promise<{ plan: TaskPlan }> {
+  const parsed = UpdateTaskPlanRequestSchema.parse(req);
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}/plans/${encodeURIComponent(planId)}`,
+    { method: 'PATCH', body: JSON.stringify(parsed) },
+    TaskPlanResponseSchema,
+    'TaskPlanResponse',
   );
 }

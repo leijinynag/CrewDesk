@@ -11,9 +11,12 @@ import {
   createLinkedAbortController,
   extractToolParamSummary,
   formatToolCallSummary,
+  isReadonlyExecutionMode,
+  isUnsupportedFlagError,
   normalizeModelFlag,
   probeBinary,
   safeJsonParse,
+  wrapReadonlyPrompt,
   type AgentAdapter,
   type AgentRunOptions,
   type AgentRunResult,
@@ -256,9 +259,15 @@ export function parsePiRpcLine(rawLine: string, ctx: AdapterParseContext): PiPar
   }
 }
 
-function buildPiArgs(options: AgentRunOptions, resolvedSessionId?: string): string[] {
+export function buildPiArgs(
+  options: AgentRunOptions,
+  resolvedSessionId?: string,
+  opts: { skipToolsFlag?: boolean } = {},
+): string[] {
   const extraArgs = options.extraArgs ?? [];
   const model = normalizeModelFlag(options.model);
+  const useReadonlyTools =
+    isReadonlyExecutionMode(options.executionMode) && opts.skipToolsFlag !== true;
   const sessionArgs =
     options.ephemeralSession === true
       ? ['--no-session']
@@ -270,6 +279,7 @@ function buildPiArgs(options: AgentRunOptions, resolvedSessionId?: string): stri
   return [
     '--mode',
     'rpc',
+    ...(useReadonlyTools ? ['--tools', 'read,grep,find,ls'] : []),
     ...(model !== undefined ? ['--model', model] : []),
     ...(options.thinking !== undefined ? ['--thinking', options.thinking] : []),
     ...sessionArgs,
@@ -294,13 +304,37 @@ export class PiAdapter implements AgentAdapter {
   constructor(private readonly processManager: ProcessManager) {}
 
   async run(options: AgentRunOptions): Promise<AgentRunResult> {
+    const first = await this.runOnce(options, false);
+    if (
+      isReadonlyExecutionMode(options.executionMode) &&
+      first.exitCode !== 0 &&
+      !first.aborted &&
+      !first.quotaExceeded &&
+      isUnsupportedFlagError(first.errorMessage ?? '', ['--tools'])
+    ) {
+      options.onEvent({
+        taskId: options.taskId,
+        nodeId: options.nodeId,
+        agentId: options.agentId,
+        type: 'node.step',
+        summary: '当前 Pi CLI 不支持 --tools 参数，降级为只读提示词重试',
+      });
+      return this.runOnce(
+        { ...options, prompt: wrapReadonlyPrompt(options.prompt, options.executionMode) },
+        true,
+      );
+    }
+    return first;
+  }
+
+  private async runOnce(options: AgentRunOptions, skipToolsFlag: boolean): Promise<AgentRunResult> {
     const binaryPath = options.binaryPath ?? 'pi';
     // 非一次性模式必须分配并持久化 sessionId，使后续同引擎多轮对话可按 --session-id 原生续接。
     const sessionId = options.ephemeralSession === true ? undefined : (options.sessionId ?? randomUUID());
     if (options.ephemeralSession !== true && options.sessionDir !== undefined) {
       fs.mkdirSync(options.sessionDir, { recursive: true });
     }
-    const args = buildPiArgs(options, sessionId);
+    const args = buildPiArgs(options, sessionId, { skipToolsFlag });
     const ctx: AdapterParseContext = {
       taskId: options.taskId,
       nodeId: options.nodeId,

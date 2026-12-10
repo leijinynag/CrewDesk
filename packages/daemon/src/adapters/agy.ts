@@ -5,6 +5,7 @@ import {
   awaitChildExit,
   createLinkedAbortController,
   formatToolCallSummary,
+  isReadonlyExecutionMode,
   normalizeModelFlag,
   probeBinary,
   safeJsonParse,
@@ -223,9 +224,9 @@ export function buildAgyArgs(options: AgentRunOptions): string[] {
     '--dangerously-skip-permissions',
   ];
 
-  if (options.executionMode === 'plan') {
+  if (isReadonlyExecutionMode(options.executionMode)) {
     args.push('--mode', 'plan');
-  } else if (options.executionMode === 'edit') {
+  } else if (options.executionMode === 'edit' || options.executionMode === 'auto') {
     args.push('--mode', 'auto');
   }
 

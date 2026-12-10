@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 
 import {
@@ -5,13 +6,14 @@ import {
   PruneWorktreeRequestSchema,
   UpdateProjectRequestSchema,
   parseOrThrow,
+  type SecondaryRepo,
 } from '@crewdesk/shared';
 import type { Hono } from 'hono';
 
 import type { CrewRepositories } from '../db/repositories.js';
 import { cleanupNonGitBaseline, type DiffWatcherManager } from '../git/diffWatcher.js';
 import { inspectProjectGit, pruneProjectCrewWorktree } from '../git/projectGitInfo.js';
-import { cleanupTaskWorktree, detectGitRepo } from '../git/worktreeManager.js';
+import { cleanupTaskWorktree, detectGitRepo, TargetDirectoryError } from '../git/worktreeManager.js';
 import type { MultiAgentOrchestrator } from '../orchestrator/multiOrchestrator.js';
 import type { SingleAgentRunner } from '../orchestrator/singleRunner.js';
 
@@ -20,6 +22,42 @@ export interface ProjectRouteDeps {
   diffWatcher: DiffWatcherManager;
   singleRunner: SingleAgentRunner;
   multiOrchestrator: MultiAgentOrchestrator;
+}
+
+async function normalizeAndValidateSecondaryRepos(
+  primaryRoot: string,
+  secondaryRepos: readonly SecondaryRepo[],
+): Promise<SecondaryRepo[]> {
+  const normalizedPrimary = path.resolve(primaryRoot);
+  const seenAliases = new Set<string>(['primary']);
+  const seenPaths = new Set<string>([normalizedPrimary]);
+  const validated: SecondaryRepo[] = [];
+
+  for (const item of secondaryRepos) {
+    const alias = item.alias.trim();
+    if (alias.length === 0 || seenAliases.has(alias)) {
+      throw new Error(`次仓库别名 "${item.alias}" 冲突或不可用（不得为空、重复或命名为 primary）`);
+    }
+    const resolved = path.resolve(item.rootPath);
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+      throw new TargetDirectoryError(resolved);
+    }
+    if (seenPaths.has(resolved)) {
+      throw new Error(`次仓库目录重复或与主仓库相同: ${resolved}`);
+    }
+    seenAliases.add(alias);
+    seenPaths.add(resolved);
+
+    const detected = await detectGitRepo(resolved);
+    validated.push({
+      id: item.id,
+      alias,
+      rootPath: resolved,
+      isGitRepo: detected.isGitRepo,
+    });
+  }
+
+  return validated;
 }
 
 /**
@@ -42,11 +80,37 @@ export function registerProjectRoutes(app: Hono, deps: ProjectRouteDeps): void {
     const detection = await detectGitRepo(resolvedPath);
     const existing = repos.getProjectByRootPath(resolvedPath);
 
-    const project = repos.ensureProject({
+    let project = repos.ensureProject({
       rootPath: resolvedPath,
       isGitRepo: detection.isGitRepo,
       name: req.name,
     });
+
+    if (req.secondaryRepos !== undefined || req.worktreeIsolationMode !== undefined) {
+      let normalizedSecondary: SecondaryRepo[] | undefined;
+      if (req.secondaryRepos !== undefined) {
+        try {
+          normalizedSecondary = await normalizeAndValidateSecondaryRepos(
+            resolvedPath,
+            req.secondaryRepos,
+          );
+        } catch (error) {
+          if (error instanceof TargetDirectoryError) throw error;
+          return c.json(
+            { error: 'bad_request', message: error instanceof Error ? error.message : String(error) },
+            400,
+          );
+        }
+      }
+      project =
+        repos.updateProject(project.id, {
+          ...(normalizedSecondary === undefined ? {} : { secondaryRepos: normalizedSecondary }),
+          ...(req.worktreeIsolationMode === undefined
+            ? {}
+            : { worktreeIsolationMode: req.worktreeIsolationMode }),
+          updatedAt: Date.now(),
+        }) ?? project;
+    }
 
     return c.json({ project }, existing === undefined ? 201 : 200);
   });
@@ -59,10 +123,31 @@ export function registerProjectRoutes(app: Hono, deps: ProjectRouteDeps): void {
     }
 
     const req = parseOrThrow(UpdateProjectRequestSchema, await c.req.json(), 'UpdateProjectRequest');
+    let normalizedSecondary: SecondaryRepo[] | undefined;
+    if (req.secondaryRepos !== undefined) {
+      try {
+        normalizedSecondary = await normalizeAndValidateSecondaryRepos(
+          existing.rootPath,
+          req.secondaryRepos,
+        );
+      } catch (error) {
+        if (error instanceof TargetDirectoryError) throw error;
+        return c.json(
+          { error: 'bad_request', message: error instanceof Error ? error.message : String(error) },
+          400,
+        );
+      }
+    }
+
     const updated = repos.updateProject(projectId, {
       ...(req.name === undefined ? {} : { name: req.name.trim() }),
       ...(req.pinned === undefined ? {} : { pinned: req.pinned }),
       ...(req.worktreeHooks === undefined ? {} : { worktreeHooks: req.worktreeHooks }),
+      ...(normalizedSecondary === undefined ? {} : { secondaryRepos: normalizedSecondary }),
+      ...(req.worktreeIsolationMode === undefined
+        ? {}
+        : { worktreeIsolationMode: req.worktreeIsolationMode }),
+      ...(req.roleTemplates === undefined ? {} : { roleTemplates: req.roleTemplates }),
       updatedAt: Date.now(),
     });
 

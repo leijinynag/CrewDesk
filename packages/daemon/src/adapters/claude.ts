@@ -7,9 +7,12 @@ import {
   createLinkedAbortController,
   extractToolParamSummary,
   formatToolCallSummary,
+  isReadonlyExecutionMode,
+  isUnsupportedFlagError,
   normalizeModelFlag,
   probeBinary,
   safeJsonParse,
+  wrapReadonlyPrompt,
   type AgentAdapter,
   type AgentRunOptions,
   type AgentRunResult,
@@ -199,13 +202,19 @@ export function parseClaudeStreamLine(rawLine: string, ctx: AdapterParseContext)
   }
 }
 
-function buildClaudeArgs(options: AgentRunOptions): string[] {
+export function buildClaudeArgs(
+  options: AgentRunOptions,
+  opts: { skipPermissionMode?: boolean } = {},
+): string[] {
   const extraArgs = options.extraArgs ?? [];
   const model = normalizeModelFlag(options.model);
+  const usePlanPermission =
+    isReadonlyExecutionMode(options.executionMode) && opts.skipPermissionMode !== true;
   return [
     '-p',
     '--output-format=stream-json',
     '--verbose',
+    ...(usePlanPermission ? ['--permission-mode', 'plan'] : []),
     ...(model !== undefined ? ['--model', model] : []),
     ...(options.sessionId !== undefined ? ['--resume', options.sessionId] : []),
     ...extraArgs,
@@ -221,8 +230,35 @@ export class ClaudeAdapter implements AgentAdapter {
   constructor(private readonly processManager: ProcessManager) {}
 
   async run(options: AgentRunOptions): Promise<AgentRunResult> {
+    const first = await this.runOnce(options, false);
+    if (
+      isReadonlyExecutionMode(options.executionMode) &&
+      first.exitCode !== 0 &&
+      !first.aborted &&
+      !first.quotaExceeded &&
+      isUnsupportedFlagError(first.errorMessage ?? '', ['--permission-mode', 'permission-mode'])
+    ) {
+      options.onEvent({
+        taskId: options.taskId,
+        nodeId: options.nodeId,
+        agentId: options.agentId,
+        type: 'node.step',
+        summary: '当前 Claude CLI 不支持 --permission-mode，降级为只读提示词重试',
+      });
+      return this.runOnce(
+        { ...options, prompt: wrapReadonlyPrompt(options.prompt, options.executionMode) },
+        true,
+      );
+    }
+    return first;
+  }
+
+  private async runOnce(
+    options: AgentRunOptions,
+    skipPermissionMode: boolean,
+  ): Promise<AgentRunResult> {
     const binaryPath = options.binaryPath ?? 'claude';
-    const args = buildClaudeArgs(options);
+    const args = buildClaudeArgs(options, { skipPermissionMode });
     const ctx: AdapterParseContext = {
       taskId: options.taskId,
       nodeId: options.nodeId,

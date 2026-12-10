@@ -127,6 +127,15 @@ export function LiveDiffPane({ onClose }: LiveDiffPaneProps): ReactElement | nul
         </div>
       </div>
 
+      {task.isGitRepo && task.worktreePath === null ? (
+        <div className="flex shrink-0 items-center gap-1.5 border-b border-[var(--px-line)] bg-[#FFF8DB] px-3 py-1.5 text-[11px] font-semibold text-[#7A5200]">
+          <PixelIcon name="folder" size={12} className="shrink-0" />
+          <span className="min-w-0 truncate">
+            直改原仓库模式：改动直接落在 {task.targetDir} 工作区
+          </span>
+        </div>
+      ) : null}
+
       {diff !== undefined && !diff.isGitRepo ? (
         <div className="flex shrink-0 items-center gap-1.5 border-b border-[var(--px-line)] bg-[var(--px-bg)] px-3 py-1.5 text-xs">
           <PixelIcon name="folder" size={12} className="text-[var(--px-muted)]" />

@@ -18,7 +18,12 @@ import type { ProcessManager } from '../adapters/processManager.js';
 import type { EngineRegistry } from '../adapters/registry.js';
 import type { CrewRepositories } from '../db/repositories.js';
 import type { TaskEventBus } from '../events/eventBus.js';
-import { buildBossPlanPrompt, parseAndValidateBossPlan, PlanValidationError } from './planParser.js';
+import {
+  buildBossPlanPrompt,
+  parseBossOutputWithMarkdown,
+  PlanValidationError,
+} from './planParser.js';
+import { PlanManager } from './planManager.js';
 import { getCrewDeskPiSessionDir, resolveTurnContext } from './taskContext.js';
 import {
   AdapterNotAvailableError,
@@ -47,6 +52,7 @@ export interface BossPlannerDeps {
   processManager: ProcessManager;
   /** Slice 2.4 接入完整编排器时注入，用于在规划批准后启动 Worker 派发。 */
   onPlanApproved?: (taskId: string) => void;
+  planManager?: PlanManager;
 }
 
 /**
@@ -114,9 +120,12 @@ export function applySubtaskAssignments(
  */
 export class BossPlanner {
   private readonly activeRuns = new Map<string, ActiveRun>();
+  private readonly planManager: PlanManager;
   private onQuotaPaused: ((taskId: string, node: TaskNode, reason: string) => void) | undefined;
 
-  constructor(private readonly deps: BossPlannerDeps) {}
+  constructor(private readonly deps: BossPlannerDeps) {
+    this.planManager = deps.planManager ?? new PlanManager({ repos: deps.repos });
+  }
 
   /** 由 MultiAgentOrchestrator 注入：Boss 限流暂停后触发自动备选链调度。 */
   setOnQuotaPaused(handler: (taskId: string, node: TaskNode, reason: string) => void): void {
@@ -290,6 +299,7 @@ export class BossPlanner {
 
     const updatedPlan = applySubtaskAssignments(task.plan, req.subtaskAssignments);
     repos.updateTask(taskId, { plan: updatedPlan, status: 'running', updatedAt: Date.now() });
+    this.planManager.syncActivePlanStatus(taskId, 'approved', updatedPlan);
 
     const updatedTask = repos.getTask(taskId);
     if (updatedTask === undefined) throw new TaskNotFoundError(taskId);
@@ -370,10 +380,16 @@ export class BossPlanner {
         currentNodeId: node.id,
       });
 
+      const project =
+        task.projectId !== undefined && task.projectId !== null
+          ? repos.getProject(task.projectId)
+          : repos.getProjectByRootPath(task.targetDir);
+
       let sessionId: string | undefined = turnContext.inheritedSessionId;
       const basePrompt = buildBossPlanPrompt({
         goal: turnContext.prompt,
         task,
+        project,
         availableEngines: repos.listEngines(),
         revisionFeedback: options.revisionFeedback,
         forceOrchestrate: options.forceOrchestrate,
@@ -438,9 +454,10 @@ export class BossPlanner {
         }
 
         try {
-          const parsedPlan = parseAndValidateBossPlan(result.finalText, {
+          const parsedOutput = parseBossOutputWithMarkdown(result.finalText, {
             forceOrchestrate: options.forceOrchestrate === true || Boolean(options.revisionFeedback),
           });
+          const parsedPlan = parsedOutput.plan;
 
           if (
             parsedPlan.intent === 'direct_reply' &&
@@ -452,7 +469,7 @@ export class BossPlanner {
           }
 
           const finalPlan = options.forceOrchestrate ? { ...parsedPlan, skipReview: false } : parsedPlan;
-          this.completePlanning(task, node, bossEngine, finalPlan, sessionId);
+          this.completePlanning(task, node, bossEngine, finalPlan, parsedOutput.markdownContent, sessionId);
           return;
         } catch (error) {
           if (!(error instanceof PlanValidationError)) throw error;
@@ -533,6 +550,7 @@ export class BossPlanner {
     node: TaskNode,
     bossEngine: EngineProfile,
     plan: BossPlan,
+    markdownContent: string,
     sessionId: string | undefined,
   ): void {
     const { repos, eventBus } = this.deps;
@@ -540,7 +558,13 @@ export class BossPlanner {
 
     this.restoreEngineIfRateLimited(bossEngine.id);
 
-    repos.updateTask(task.id, { plan, updatedAt: endedAt });
+    const planRecord = this.planManager.createFromBossPlan(task, plan, markdownContent, {
+      createdByHandle: bossEngine.id,
+      status: task.autoApprovePlan ? 'approved' : 'draft',
+      setActive: true,
+    });
+
+    repos.updateTask(task.id, { plan, activePlanId: planRecord.id, updatedAt: endedAt });
     repos.updateNode(node.id, {
       status: 'done',
       sessionId: sessionId ?? null,
@@ -554,15 +578,15 @@ export class BossPlanner {
       agentId: bossEngine.id,
       type: 'node.completed',
       summary: '规划完成',
-      payload: { plan, sessionId },
+      payload: { plan, planId: planRecord.id, sessionId },
     });
     eventBus.publish({
       taskId: task.id,
       nodeId: node.id,
       agentId: bossEngine.id,
       type: 'plan.ready',
-      summary: '执行方案已就绪',
-      payload: { plan },
+      summary: `执行方案 #${planRecord.seq} 已就绪`,
+      payload: { plan, planRecord },
     });
 
     if (task.autoApprovePlan) {

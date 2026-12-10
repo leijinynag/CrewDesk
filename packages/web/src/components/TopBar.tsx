@@ -23,6 +23,7 @@ export function TopBar(): ReactElement {
   const activeTaskId = useCrewStore((state) => state.activeTaskId);
   const nodesByTask = useCrewStore((state) => state.nodesByTask);
   const diffByTask = useCrewStore((state) => state.diffByTask);
+  const plansByTask = useCrewStore((state) => state.plansByTask);
   const sseStatus = useCrewStore((state) => state.sseStatus);
   const requestSwitchMode = useCrewStore((state) => state.requestSwitchMode);
   const requestSwitchEngine = useCrewStore((state) => state.requestSwitchEngine);
@@ -30,6 +31,7 @@ export function TopBar(): ReactElement {
   const openTeamConfigModal = useCrewStore((state) => state.openTeamConfigModal);
   const openHandoffModal = useCrewStore((state) => state.openHandoffModal);
   const openReportModal = useCrewStore((state) => state.openReportModal);
+  const openPlansDrawer = useCrewStore((state) => state.openPlansDrawer);
   const openCommandPalette = useCrewStore((state) => state.openCommandPalette);
   const notificationsEnabled = useCrewStore((state) => state.notificationsEnabled);
   const notificationPermission = useCrewStore((state) => state.notificationPermission);
@@ -37,6 +39,7 @@ export function TopBar(): ReactElement {
 
   const task = tasks.find((item) => item.id === activeTaskId);
   const nodes = activeTaskId === null ? [] : (nodesByTask[activeTaskId] ?? []);
+  const taskPlans = activeTaskId === null ? [] : (plansByTask[activeTaskId] ?? []);
   const diff = activeTaskId === null ? undefined : diffByTask[activeTaskId];
   const pausedQuotaNode =
     nodes.find((node) => node.status === 'paused_quota') ??
@@ -152,6 +155,18 @@ export function TopBar(): ReactElement {
           >
             <PixelIcon name="alert" size={11} />
             <span>额度受限 · 接管</span>
+          </button>
+        ) : null}
+
+        {task !== undefined ? (
+          <button
+            type="button"
+            onClick={openPlansDrawer}
+            className="px-btn py-1"
+            title="查看或编辑本会话的版本化 PLAN.md 文档"
+          >
+            <PixelIcon name="clipboard" size={11} />
+            <span>Plans ({taskPlans.length})</span>
           </button>
         ) : null}
 

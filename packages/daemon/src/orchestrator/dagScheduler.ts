@@ -5,8 +5,10 @@ import type {
   BossPlanSubtask,
   EngineProfile,
   MultiAgentConfig,
+  Project,
   Task,
   TaskNode,
+  TaskPlan,
   TaskStatus,
 } from '@crewdesk/shared';
 
@@ -20,6 +22,7 @@ import type { EngineRegistry } from '../adapters/registry.js';
 import type { CrewRepositories } from '../db/repositories.js';
 import type { TaskEventBus } from '../events/eventBus.js';
 import type { DiffWatcherManager } from '../git/diffWatcher.js';
+import { resolveRepoTarget, shouldIsolateWaveWorkers } from '../git/repoConcurrency.js';
 import {
   captureSubWorktreeDelta,
   cleanupSubWorktree,
@@ -29,8 +32,10 @@ import {
   type SubWorktreeHandle,
   type WorkerDelta,
 } from '../git/subWorktreeManager.js';
+import { extractSectionFromMarkdown, type PlanManager } from './planManager.js';
 import { PlanValidationError } from './planParser.js';
 import { AdapterNotAvailableError, EngineNotFoundError, TaskNotFoundError } from './singleRunner.js';
+import { collectChangedFilesStat } from './verifyGate.js';
 
 /**
  * DAG 拓扑波次调度器。
@@ -46,6 +51,8 @@ export interface WorkerExecutionSummary {
   engineId: string;
   nodeId: string;
   finalText: string;
+  repoAlias?: string;
+  changedFilesStat?: string[];
 }
 
 export interface DagExecutionResult {
@@ -61,10 +68,15 @@ export interface DagSchedulerDeps {
   registry: EngineRegistry;
   processManager: ProcessManager;
   diffWatcher: DiffWatcherManager;
+  planManager?: PlanManager;
+  maxConcurrency?: number;
 }
+
+const DEFAULT_MAX_CONCURRENCY = 3;
 
 interface WorkerWaveResult {
   subtask: BossPlanSubtask;
+  mergeTargetDir: string;
   summary: WorkerExecutionSummary | null;
   delta: WorkerDelta | null;
   aborted: boolean;
@@ -172,21 +184,107 @@ export function resolveWorkerEngine(
   throw new EngineNotFoundError(task.defaultEngineId);
 }
 
-function buildWorkerPrompt(subtask: BossPlanSubtask, task: Task): string {
-  const lines = [
+function buildWorkerPrompt(
+  subtask: BossPlanSubtask,
+  task: Task,
+  context?: {
+    plan?: BossPlan;
+    planRecord?: TaskPlan;
+    siblingSubtasks?: readonly BossPlanSubtask[];
+    priorSummaries?: readonly WorkerExecutionSummary[];
+    repoAlias?: string;
+    targetRepoCwd?: string;
+  },
+): string {
+  const planSectionBody =
+    context?.planRecord !== undefined
+      ? extractSectionFromMarkdown(
+          context.planRecord.markdownContent,
+          subtask.planSection,
+          subtask.id,
+        )
+      : null;
+
+  const lines: string[] = [
     '你是一名多 Agent 开发团队的 Worker，负责完成一个开发切片。',
     '',
     `子任务 ID: ${subtask.id}`,
     `子任务标题: ${subtask.title}`,
+    `目标仓库别名: ${context?.repoAlias ?? subtask.repoAlias ?? 'primary'}`,
     `工作说明: ${subtask.brief}`,
     `预期产出文件: ${subtask.expectedFiles.length > 0 ? subtask.expectedFiles.join(', ') : '（未指定）'}`,
     `验证命令: ${subtask.verifyCommands.length > 0 ? subtask.verifyCommands.join(' && ') : '（未指定）'}`,
+  ];
+
+  if (context?.plan !== undefined) {
+    lines.push('', '【全局目标与架构契约】', `总目标：${context.plan.goalSummary}`);
+    if (context.plan.architectureNotes.trim().length > 0) {
+      lines.push(`架构要点：${context.plan.architectureNotes.trim()}`);
+    }
+  }
+
+  if (context?.planRecord !== undefined) {
+    lines.push(
+      `完整设计文档（需要上下文时可直接读取）: ${context.planRecord.markdownPath}`,
+    );
+    if (planSectionBody !== null) {
+      lines.push('', '【本切片详细设计章节（来自 PLAN.md）】', planSectionBody);
+    }
+  }
+
+  const siblings = (context?.siblingSubtasks ?? []).filter((item) => item.id !== subtask.id);
+  if (siblings.length > 0) {
+    lines.push('', '【同波次其他并发队友与文件边界（严禁修改队友负责的文件）】');
+    for (const sib of siblings) {
+      lines.push(
+        `- ${sib.id} (${sib.title}): [${sib.expectedFiles.join(', ') || '未指定'}]`,
+      );
+    }
+  }
+
+  const prior = context?.priorSummaries ?? [];
+  if (prior.length > 0) {
+    lines.push('', '【前置波次上游产出摘要（当前工作区已合入以下改动）】');
+    for (const prev of prior) {
+      const filesText =
+        prev.changedFilesStat !== undefined && prev.changedFilesStat.length > 0
+          ? `；变更文件: ${prev.changedFilesStat.join(', ')}`
+          : '';
+      const snippet = prev.finalText.trim().slice(0, 260) || '已完成';
+      lines.push(`- ${prev.subtaskId} (${prev.title} / ${prev.engineId}): ${snippet}${filesText}`);
+    }
+  }
+
+  lines.push(
     '',
-    `任务目标目录: ${task.targetDir}`,
+    `工作目录: ${context?.targetRepoCwd ?? task.targetDir}`,
     '请直接在当前工作目录中修改或新增文件。',
     '严格禁止执行 git commit 或 git push；所有改动只保留在工作区中。',
-  ];
+  );
   return lines.join('\n');
+}
+
+/** 受控并发池：保证每波次同时运行的 Worker 数量不超过 maxConcurrency。 */
+async function runWithConcurrencyLimit<T, R>(
+  items: readonly T[],
+  limit: number,
+  workerFn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const safeLimit = Math.max(1, limit);
+  const results: R[] = new Array<R>(items.length);
+  let cursor = 0;
+
+  const runner = async (): Promise<void> => {
+    while (cursor < items.length) {
+      const idx = cursor;
+      cursor += 1;
+      results[idx] = await workerFn(items[idx]!, idx);
+    }
+  };
+
+  const poolSize = Math.min(safeLimit, items.length);
+  await Promise.all(Array.from({ length: poolSize }, () => runner()));
+  return results;
 }
 
 function buildConflictResolutionPrompt(conflictedFiles: string[]): string {
@@ -255,6 +353,16 @@ export class DagScheduler {
     const task = repos.getTask(taskId);
     if (task === undefined) throw new TaskNotFoundError(taskId);
 
+    const project =
+      task.projectId !== undefined && task.projectId !== null
+        ? repos.getProject(task.projectId)
+        : repos.getProjectByRootPath(task.targetDir);
+    const activePlanRecord =
+      task.activePlanId !== undefined && task.activePlanId !== null
+        ? repos.getTaskPlan(task.activePlanId)
+        : undefined;
+    const maxConcurrency = this.deps.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY;
+
     const layers = computeDagLayers(plan.subtasks);
     const workerSummaries: WorkerExecutionSummary[] = [];
     const controllers = new Set<AbortController>();
@@ -263,13 +371,47 @@ export class DagScheduler {
     try {
       for (let waveIndex = 0; waveIndex < layers.length; waveIndex += 1) {
         const wave = layers[waveIndex]!;
-        const useSubWorktrees = task.isGitRepo && task.worktreePath !== null && wave.length >= 2;
+        const priorSnapshots = [...workerSummaries];
 
-        const waveResults = await Promise.all(
-          wave.map((subtask, index) =>
-            this.runWorker(task, subtask, config, index, controllers, useSubWorktrees),
-          ),
+        // 解析每个子任务所属的仓库，并仅对同波次中在同一 Git 仓库出现 >=2 次的子任务启用子 Worktree。
+        const waveTargets = wave.map((subtask) => {
+          const repoAlias = subtask.repoAlias ?? 'primary';
+          if (repoAlias === 'primary' && task.worktreePath !== null) {
+            return {
+              subtaskId: subtask.id,
+              repoAlias,
+              baseDir: task.worktreePath,
+              isGitRepo: task.isGitRepo,
+              isPrimaryTaskWorktree: true,
+            };
+          }
+          const resolved = resolveRepoTarget(project, task.targetDir, repoAlias);
+          return {
+            subtaskId: subtask.id,
+            repoAlias: resolved.alias,
+            baseDir: resolved.rootPath,
+            isGitRepo: resolved.isGitRepo,
+            isPrimaryTaskWorktree: false,
+          };
+        });
+
+        const isolationMap = shouldIsolateWaveWorkers(
+          waveTargets.map((t) => ({ key: t.subtaskId, repoRoot: t.baseDir, isGitRepo: t.isGitRepo })),
         );
+
+        const waveResults = await runWithConcurrencyLimit(wave, maxConcurrency, (subtask, index) => {
+          const targetInfo = waveTargets[index]!;
+          const useSubWorktree = isolationMap.get(subtask.id) === true;
+          return this.runWorker(task, subtask, config, index, controllers, {
+            useSubWorktree,
+            targetInfo,
+            project,
+            plan,
+            planRecord: activePlanRecord,
+            siblingSubtasks: wave,
+            priorSummaries: priorSnapshots,
+          });
+        });
 
         const aborted = waveResults.find((result) => result.aborted);
         if (aborted !== undefined) {
@@ -299,11 +441,17 @@ export class DagScheduler {
           }
         }
 
-        if (useSubWorktrees) {
-          const deltas = waveResults
-            .map((result) => result.delta)
-            .filter((delta): delta is WorkerDelta => delta !== null);
+        // 按目标仓库分组执行增量合并（仅存在 delta 的隔离仓库才会进入三方合并）。
+        const deltasByDir = new Map<string, WorkerDelta[]>();
+        for (const result of waveResults) {
+          if (result.delta !== null) {
+            const list = deltasByDir.get(result.mergeTargetDir) ?? [];
+            list.push(result.delta);
+            deltasByDir.set(result.mergeTargetDir, list);
+          }
+        }
 
+        if (deltasByDir.size > 0) {
           repos.updateTask(taskId, { status: 'merging', updatedAt: Date.now() });
           this.publishStatus(taskId, 'merging', '正在合并并行 Worker 产出');
           eventBus.publish({
@@ -315,63 +463,55 @@ export class DagScheduler {
             payload: { waveIndex, subtaskIds: wave.map((subtask) => subtask.id) },
           });
 
-          const mergeResult = await mergeWorkerDeltasIntoTask(task, deltas);
+          const allMergedFiles: string[] = [];
+          for (const [mergeDir, deltas] of deltasByDir.entries()) {
+            const mergeResult = await mergeWorkerDeltasIntoTask(task, deltas, mergeDir);
+            allMergedFiles.push(...mergeResult.mergedFiles);
 
-          if (mergeResult.ok) {
-            eventBus.publish({
-              taskId,
-              nodeId: 'system',
-              agentId: 'dag-scheduler',
-              type: 'merge.completed',
-              summary: '并行 Worker 产出合并完成',
-              payload: { mergedFiles: mergeResult.mergedFiles },
-            });
-            await diffWatcher.refreshNow(task);
-            repos.updateTask(taskId, { status: 'running', updatedAt: Date.now() });
-            this.publishStatus(taskId, 'running', '合并完成，继续执行');
-            continue;
+            if (!mergeResult.ok) {
+              eventBus.publish({
+                taskId,
+                nodeId: 'system',
+                agentId: 'dag-scheduler',
+                type: 'merge.conflict',
+                summary: '并行 Worker 产出发生冲突',
+                payload: { conflictedFiles: mergeResult.conflictedFiles, mergeDir },
+              });
+
+              const bossResult = await this.resolveConflictWithBoss(
+                task,
+                config,
+                mergeResult.conflictedFiles,
+                controllers,
+                mergeDir,
+              );
+
+              if (bossResult.aborted) {
+                repos.updateTask(taskId, { status: 'stopped', updatedAt: Date.now() });
+                this.publishStatus(taskId, 'stopped', '任务已停止');
+                return { status: 'stopped', workerSummaries };
+              }
+
+              if (!bossResult.ok) {
+                repos.updateTask(taskId, { status: 'awaiting_human', updatedAt: Date.now() });
+                this.publishStatus(taskId, 'awaiting_human', '合并冲突无法自动消解，等待人工处理');
+                return { status: 'awaiting_human', workerSummaries, conflictedFiles: bossResult.remaining };
+              }
+            }
           }
 
           eventBus.publish({
             taskId,
             nodeId: 'system',
             agentId: 'dag-scheduler',
-            type: 'merge.conflict',
-            summary: '并行 Worker 产出发生冲突',
-            payload: { conflictedFiles: mergeResult.conflictedFiles },
+            type: 'merge.completed',
+            summary: '并行 Worker 产出合并完成',
+            payload: { mergedFiles: allMergedFiles },
           });
-
-          const bossResult = await this.resolveConflictWithBoss(
-            task,
-            config,
-            mergeResult.conflictedFiles,
-            controllers,
-          );
-
-          if (bossResult.aborted) {
-            repos.updateTask(taskId, { status: 'stopped', updatedAt: Date.now() });
-            this.publishStatus(taskId, 'stopped', '任务已停止');
-            return { status: 'stopped', workerSummaries };
-          }
-
-          if (bossResult.ok) {
-            eventBus.publish({
-              taskId,
-              nodeId: 'system',
-              agentId: 'dag-scheduler',
-              type: 'merge.completed',
-              summary: 'Boss 已消解合并冲突',
-              payload: { mergedFiles: mergeResult.mergedFiles },
-            });
-            await diffWatcher.refreshNow(task);
-            repos.updateTask(taskId, { status: 'running', updatedAt: Date.now() });
-            this.publishStatus(taskId, 'running', '冲突已消解，继续执行');
-            continue;
-          }
-
-          repos.updateTask(taskId, { status: 'awaiting_human', updatedAt: Date.now() });
-          this.publishStatus(taskId, 'awaiting_human', '合并冲突无法自动消解，等待人工处理');
-          return { status: 'awaiting_human', workerSummaries, conflictedFiles: bossResult.remaining };
+          await diffWatcher.refreshNow(task);
+          repos.updateTask(taskId, { status: 'running', updatedAt: Date.now() });
+          this.publishStatus(taskId, 'running', '合并完成，继续执行');
+          continue;
         }
 
         await diffWatcher.refreshNow(task);
@@ -391,7 +531,15 @@ export class DagScheduler {
     config: MultiAgentConfig,
     index: number,
     controllers: Set<AbortController>,
-    useSubWorktrees: boolean,
+    ctx: {
+      useSubWorktree: boolean;
+      targetInfo: { repoAlias: string; baseDir: string; isGitRepo: boolean; isPrimaryTaskWorktree: boolean };
+      project: Project | undefined;
+      plan: BossPlan;
+      planRecord: TaskPlan | undefined;
+      siblingSubtasks: readonly BossPlanSubtask[];
+      priorSummaries: readonly WorkerExecutionSummary[];
+    },
   ): Promise<WorkerWaveResult> {
     const { repos, eventBus, registry } = this.deps;
     let handle: SubWorktreeHandle | null = null;
@@ -407,14 +555,11 @@ export class DagScheduler {
       const controller = new AbortController();
       controllers.add(controller);
 
-      let cwd = task.worktreePath ?? task.targetDir;
-      if (useSubWorktrees) {
-        const project =
-          task.projectId !== undefined && task.projectId !== null
-            ? repos.getProject(task.projectId)
-            : repos.getProjectByRootPath(task.targetDir);
+      let cwd = ctx.targetInfo.baseDir;
+      if (ctx.useSubWorktree) {
         handle = await createWorkerSubWorktree(task, subtask.id, {
-          dbHooks: project?.worktreeHooks,
+          dbHooks: ctx.project?.worktreeHooks,
+          targetRepoDir: ctx.targetInfo.isPrimaryTaskWorktree ? undefined : ctx.targetInfo.baseDir,
         });
         cwd = handle.worktreePath;
       }
@@ -463,6 +608,15 @@ export class DagScheduler {
         summary: `开始执行: ${subtask.title}`,
       });
 
+      const workerPrompt = buildWorkerPrompt(subtask, task, {
+        plan: ctx.plan,
+        planRecord: ctx.planRecord,
+        siblingSubtasks: ctx.siblingSubtasks,
+        priorSummaries: ctx.priorSummaries,
+        repoAlias: ctx.targetInfo.repoAlias,
+        targetRepoCwd: cwd,
+      });
+
       let result: AgentRunResult;
       try {
         result = await adapter.run({
@@ -470,7 +624,7 @@ export class DagScheduler {
           nodeId: node.id,
           agentId: engine.id,
           cwd,
-          prompt: buildWorkerPrompt(subtask, task),
+          prompt: workerPrompt,
           binaryPath: engine.binaryPath,
           model: engine.defaultModel,
           ephemeralSession: true,
@@ -514,7 +668,15 @@ export class DagScheduler {
           type: 'node.stopped',
           summary: 'Worker 已停止',
         });
-        return { subtask, summary: null, delta: null, aborted: true, quotaExceeded: false, failed: false };
+        return {
+          subtask,
+          mergeTargetDir: ctx.targetInfo.baseDir,
+          summary: null,
+          delta: null,
+          aborted: true,
+          quotaExceeded: false,
+          failed: false,
+        };
       }
 
       if (result.quotaExceeded) {
@@ -540,7 +702,15 @@ export class DagScheduler {
 
         const pausedNode = repos.getNode(node.id) ?? node;
         this.onQuotaPaused?.(task.id, pausedNode, bubble);
-        return { subtask, summary: null, delta: null, aborted: false, quotaExceeded: true, failed: false };
+        return {
+          subtask,
+          mergeTargetDir: ctx.targetInfo.baseDir,
+          summary: null,
+          delta: null,
+          aborted: false,
+          quotaExceeded: true,
+          failed: false,
+        };
       }
 
       if (result.exitCode === 0) {
@@ -548,6 +718,15 @@ export class DagScheduler {
         if (engineProfile !== undefined && engineProfile.status === 'rate_limited') {
           repos.updateEngineProbe(engine.id, 'available');
         }
+
+        const changedFilesStat =
+          delta !== null
+            ? [
+                ...delta.trackedFiles,
+                ...delta.addedFiles.map((f) => `+${f.path}`),
+                ...delta.deletedFiles.map((f) => `-${f}`),
+              ]
+            : await collectChangedFilesStat(cwd);
 
         repos.updateNode(node.id, { status: 'done', sessionId: result.sessionId ?? null, endedAt });
         eventBus.publish({
@@ -560,12 +739,15 @@ export class DagScheduler {
         });
         return {
           subtask,
+          mergeTargetDir: ctx.targetInfo.baseDir,
           summary: {
             subtaskId: subtask.id,
             title: subtask.title,
             engineId: engine.id,
             nodeId: node.id,
             finalText: result.finalText,
+            repoAlias: ctx.targetInfo.repoAlias,
+            changedFilesStat,
           },
           delta,
           aborted: false,
@@ -586,6 +768,7 @@ export class DagScheduler {
       });
       return {
         subtask,
+        mergeTargetDir: ctx.targetInfo.baseDir,
         summary: null,
         delta: null,
         aborted: false,
@@ -608,6 +791,7 @@ export class DagScheduler {
       }
       return {
         subtask,
+        mergeTargetDir: ctx.targetInfo.baseDir,
         summary: null,
         delta: null,
         aborted: false,
@@ -639,6 +823,7 @@ export class DagScheduler {
     config: MultiAgentConfig,
     conflictedFiles: string[],
     controllers: Set<AbortController>,
+    mergeDirOverride?: string,
   ): Promise<ConflictResolutionResult> {
     const { repos, eventBus, registry } = this.deps;
 
@@ -701,7 +886,7 @@ export class DagScheduler {
         taskId: task.id,
         nodeId,
         agentId: bossEngine.id,
-        cwd: task.worktreePath ?? task.targetDir,
+        cwd: mergeDirOverride ?? task.worktreePath ?? task.targetDir,
         prompt: buildConflictResolutionPrompt(conflictedFiles),
         binaryPath: bossEngine.binaryPath,
         model: config.bossModel ?? bossEngine.defaultModel,
@@ -722,7 +907,10 @@ export class DagScheduler {
     }
 
     const endedAt = Date.now();
-    const remaining = await findFilesWithConflictMarkers(task.worktreePath ?? task.targetDir, conflictedFiles);
+    const remaining = await findFilesWithConflictMarkers(
+      mergeDirOverride ?? task.worktreePath ?? task.targetDir,
+      conflictedFiles,
+    );
 
     if (result.aborted) {
       repos.updateNode(node.id, { status: 'stopped', endedAt });

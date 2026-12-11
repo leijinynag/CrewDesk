@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
 import {
+  CrewMemberSchema,
   EngineModelOptionSchema,
   EngineProfileSchema,
   EngineStatusSchema,
@@ -11,7 +12,9 @@ import {
   TaskNodeSchema,
   TaskPlanSchema,
   TaskSchema,
+  TeamMessageSchema,
   parseOrThrow,
+  type CrewMember,
   type EngineProfile,
   type EngineStatus,
   type HandoffBundle,
@@ -20,6 +23,7 @@ import {
   type Task,
   type TaskNode,
   type TaskPlan,
+  type TeamMessage,
 } from '@crewdesk/shared';
 
 import type { CrewDatabase } from './database.js';
@@ -35,7 +39,12 @@ type ProjectPatch = Partial<Omit<Project, 'id' | 'rootPath'>>;
 type TaskPatch = Partial<Omit<Task, 'id'>>;
 type NodePatch = Partial<Omit<TaskNode, 'id'>>;
 type TaskPlanPatch = Partial<Omit<TaskPlan, 'id' | 'taskId' | 'seq'>>;
+type CrewMemberPatch = Partial<Omit<CrewMember, 'id' | 'taskId' | 'createdAt'>>;
 type NormalizedEventInput = Omit<NormalizedEvent, 'seq' | 'timestamp'> & { timestamp?: number };
+type TeamMessageInput = Omit<TeamMessage, 'id' | 'seq' | 'createdAt'> & {
+  id?: string;
+  createdAt?: number;
+};
 
 /** 读取 NOT NULL 文本列；缺失或为 NULL 说明 Schema 已被破坏，直接抛出而非静默返回空串。 */
 function str(value: SqlOutputValue | undefined): string {
@@ -240,6 +249,49 @@ function mapTaskPlan(row: Record<string, SqlOutputValue>): TaskPlan {
       updatedAt: num(row.updated_at),
     },
     'TaskPlan',
+  );
+}
+
+function mapCrewMember(row: Record<string, SqlOutputValue>): CrewMember {
+  return parseOrThrow(
+    CrewMemberSchema,
+    {
+      id: str(row.id),
+      taskId: str(row.task_id),
+      handle: str(row.handle),
+      displayName: str(row.display_name),
+      engineId: str(row.engine_id),
+      model: nullableStr(row.model),
+      repoAlias: str(row.repo_alias),
+      writable: Number(row.writable) === 1,
+      systemPrompt: str(row.system_prompt),
+      skillPaths: parseJson(row.skill_paths_json),
+      sessionId: nullableStr(row.session_id),
+      lastReadMsgSeq: num(row.last_read_msg_seq),
+      status: str(row.status),
+      createdAt: num(row.created_at),
+      updatedAt: num(row.updated_at),
+    },
+    'CrewMember',
+  );
+}
+
+function mapTeamMessage(row: Record<string, SqlOutputValue>): TeamMessage {
+  return parseOrThrow(
+    TeamMessageSchema,
+    {
+      id: str(row.id),
+      taskId: str(row.task_id),
+      seq: num(row.seq),
+      senderType: str(row.sender_type),
+      senderHandle: str(row.sender_handle),
+      content: str(row.content),
+      mentions: parseJson(row.mentions_json),
+      planId: nullableStr(row.plan_id),
+      hopCount: num(row.hop_count),
+      createdAt: num(row.created_at),
+    },
+    'TeamMessage',
   );
 }
 
@@ -952,5 +1004,189 @@ export class CrewRepositories {
       .run(...params, planId);
     if (Number(result.changes) === 0) return undefined;
     return this.getTaskPlan(planId);
+  }
+
+  // ------------------------------------------------------------------
+  // CrewMembers & TeamMessages（群聊模式成员与共享消息板）
+  // ------------------------------------------------------------------
+
+  listCrewMembers(taskId: string): CrewMember[] {
+    const rows = this.db.raw
+      .prepare('SELECT * FROM crew_members WHERE task_id = ? ORDER BY created_at ASC')
+      .all(taskId);
+    return rows.map((row) => mapCrewMember(row));
+  }
+
+  getCrewMember(memberId: string): CrewMember | undefined {
+    const row = this.db.raw.prepare('SELECT * FROM crew_members WHERE id = ?').get(memberId);
+    return row === undefined ? undefined : mapCrewMember(row);
+  }
+
+  getCrewMemberByHandle(taskId: string, handle: string): CrewMember | undefined {
+    const row = this.db.raw
+      .prepare('SELECT * FROM crew_members WHERE task_id = ? AND lower(handle) = lower(?)')
+      .get(taskId, handle.trim());
+    return row === undefined ? undefined : mapCrewMember(row);
+  }
+
+  createCrewMember(member: CrewMember): CrewMember {
+    const validated = parseOrThrow(CrewMemberSchema, member, 'CrewMember');
+    this.db.raw
+      .prepare(
+        `INSERT INTO crew_members (
+          id, task_id, handle, display_name, engine_id, model, repo_alias,
+          writable, system_prompt, skill_paths_json, session_id,
+          last_read_msg_seq, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        validated.id,
+        validated.taskId,
+        validated.handle,
+        validated.displayName,
+        validated.engineId,
+        validated.model,
+        validated.repoAlias,
+        validated.writable ? 1 : 0,
+        validated.systemPrompt,
+        JSON.stringify(validated.skillPaths),
+        validated.sessionId,
+        validated.lastReadMsgSeq,
+        validated.status,
+        validated.createdAt,
+        validated.updatedAt,
+      );
+    return validated;
+  }
+
+  updateCrewMember(memberId: string, patch: CrewMemberPatch): CrewMember | undefined {
+    const validated = parseOrThrow(
+      CrewMemberSchema.omit({ id: true, taskId: true, createdAt: true }).partial(),
+      patch,
+      'CrewMemberPatch',
+    );
+    const assignments: string[] = [];
+    const params: SqlInputValue[] = [];
+
+    if (validated.handle !== undefined) {
+      assignments.push('handle = ?');
+      params.push(validated.handle);
+    }
+    if (validated.displayName !== undefined) {
+      assignments.push('display_name = ?');
+      params.push(validated.displayName);
+    }
+    if (validated.engineId !== undefined) {
+      assignments.push('engine_id = ?');
+      params.push(validated.engineId);
+    }
+    if (validated.model !== undefined) {
+      assignments.push('model = ?');
+      params.push(validated.model);
+    }
+    if (validated.repoAlias !== undefined) {
+      assignments.push('repo_alias = ?');
+      params.push(validated.repoAlias);
+    }
+    if (validated.writable !== undefined) {
+      assignments.push('writable = ?');
+      params.push(validated.writable ? 1 : 0);
+    }
+    if (validated.systemPrompt !== undefined) {
+      assignments.push('system_prompt = ?');
+      params.push(validated.systemPrompt);
+    }
+    if (validated.skillPaths !== undefined) {
+      assignments.push('skill_paths_json = ?');
+      params.push(JSON.stringify(validated.skillPaths));
+    }
+    if (validated.sessionId !== undefined) {
+      assignments.push('session_id = ?');
+      params.push(validated.sessionId);
+    }
+    if (validated.lastReadMsgSeq !== undefined) {
+      assignments.push('last_read_msg_seq = ?');
+      params.push(validated.lastReadMsgSeq);
+    }
+    if (validated.status !== undefined) {
+      assignments.push('status = ?');
+      params.push(validated.status);
+    }
+    if (validated.updatedAt !== undefined) {
+      assignments.push('updated_at = ?');
+      params.push(validated.updatedAt);
+    }
+
+    if (assignments.length === 0) return this.getCrewMember(memberId);
+    const result = this.db.raw
+      .prepare(`UPDATE crew_members SET ${assignments.join(', ')} WHERE id = ?`)
+      .run(...params, memberId);
+    if (Number(result.changes) === 0) return undefined;
+    return this.getCrewMember(memberId);
+  }
+
+  deleteCrewMember(memberId: string): boolean {
+    const result = this.db.raw.prepare('DELETE FROM crew_members WHERE id = ?').run(memberId);
+    return Number(result.changes) > 0;
+  }
+
+  listTeamMessages(taskId: string, afterSeq = 0, limit?: number): TeamMessage[] {
+    const sql =
+      limit === undefined
+        ? 'SELECT * FROM team_messages WHERE task_id = ? AND seq > ? ORDER BY seq ASC'
+        : 'SELECT * FROM team_messages WHERE task_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?';
+    const statement = this.db.raw.prepare(sql);
+    const rows =
+      limit === undefined ? statement.all(taskId, afterSeq) : statement.all(taskId, afterSeq, limit);
+    return rows.map((row) => mapTeamMessage(row));
+  }
+
+  createTeamMessage(input: TeamMessageInput): TeamMessage {
+    const id = input.id ?? randomUUID();
+    const createdAt = input.createdAt ?? Date.now();
+    // 用 IMMEDIATE 事务分配严格单调递增值 seq，保证多成员并发回帖绝不撞序号。
+    const seq = this.db.transaction(() => {
+      const row = this.db.raw
+        .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM team_messages WHERE task_id = ?')
+        .get(input.taskId) as { max_seq: unknown } | undefined;
+      const nextSeq = Number(row?.max_seq ?? 0) + 1;
+      this.db.raw
+        .prepare(
+          `INSERT INTO team_messages (
+            id, task_id, seq, sender_type, sender_handle, content,
+            mentions_json, plan_id, hop_count, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          input.taskId,
+          nextSeq,
+          input.senderType,
+          input.senderHandle,
+          input.content,
+          JSON.stringify(input.mentions),
+          input.planId,
+          input.hopCount,
+          createdAt,
+        );
+      return nextSeq;
+    });
+
+    return parseOrThrow(
+      TeamMessageSchema,
+      {
+        id,
+        taskId: input.taskId,
+        seq,
+        senderType: input.senderType,
+        senderHandle: input.senderHandle,
+        content: input.content,
+        mentions: input.mentions,
+        planId: input.planId,
+        hopCount: input.hopCount,
+        createdAt,
+      },
+      'TeamMessage',
+    );
   }
 }

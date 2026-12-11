@@ -1,13 +1,26 @@
 import { useCallback, useEffect, useState, type ReactElement } from 'react';
 
-import type { ProjectGitInfo, SecondaryRepo, WorktreeHooksConfig, WorktreeIsolationMode } from '@crewdesk/shared';
+import type {
+  CrewRoleTemplate,
+  ProjectGitInfo,
+  SecondaryRepo,
+  WorktreeHooksConfig,
+  WorktreeIsolationMode,
+} from '@crewdesk/shared';
 
 import { fetchProjectGitInfo, pickDirectory, pruneProjectWorktree } from '../../api/client';
 import { useCrewStore } from '../../stores/useCrewStore';
 import { ExternalOpenMenu } from '../ui/ExternalOpenMenu';
 import { PixelIcon } from '../ui/PixelIcon';
 
-type SettingsTab = 'general' | 'git' | 'hooks';
+type SettingsTab = 'general' | 'roles' | 'git' | 'hooks';
+
+function makeClientId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
+  }
+  return `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 const CREWDESK_YAML_TEMPLATE = `copyFiles:
   - .env.local
@@ -73,6 +86,7 @@ function parseEnvLines(raw: string): { ok: true; env: Record<string, string> } |
 export function ProjectSettingsModal(): ReactElement {
   const projectSettingsModalId = useCrewStore((state) => state.projectSettingsModalId);
   const projects = useCrewStore((state) => state.projects);
+  const engines = useCrewStore((state) => state.engines);
   const closeProjectSettings = useCrewStore((state) => state.closeProjectSettings);
   const updateProject = useCrewStore((state) => state.updateProject);
   const deleteProject = useCrewStore((state) => state.deleteProject);
@@ -108,6 +122,11 @@ export function ProjectSettingsModal(): ReactElement {
   const [hooksError, setHooksError] = useState<string | null>(null);
   const [copiedTemplate, setCopiedTemplate] = useState(false);
 
+  const [roleTemplatesDraft, setRoleTemplatesDraft] = useState<CrewRoleTemplate[]>([]);
+  const [savingRoles, setSavingRoles] = useState(false);
+  const [rolesFeedback, setRolesFeedback] = useState<string | null>(null);
+  const [rolesError, setRolesError] = useState<string | null>(null);
+
   const loadGitInfo = useCallback(async (projectId: string): Promise<void> => {
     setLoadingGit(true);
     setGitError(null);
@@ -140,6 +159,9 @@ export function ProjectSettingsModal(): ReactElement {
     setHooksFeedback(null);
     setHooksError(null);
     setCopiedTemplate(false);
+    setRoleTemplatesDraft(project.roleTemplates ?? []);
+    setRolesFeedback(null);
+    setRolesError(null);
     void loadGitInfo(project.id);
   }, [project?.id, loadGitInfo]);
 
@@ -205,6 +227,128 @@ export function ProjectSettingsModal(): ReactElement {
       );
     } else {
       setGeneralError(useCrewStore.getState().errorBanner ?? '更新隔离策略失败');
+    }
+  };
+
+  const pickDefaultEngine = (preferredId: string): string => {
+    const preferred = engines.find((e) => e.id === preferredId && e.status === 'available');
+    if (preferred !== undefined) return preferred.id;
+    const anyAvailable = engines.find((e) => e.status === 'available');
+    return anyAvailable?.id ?? engines[0]?.id ?? preferredId;
+  };
+
+  const applyRolePreset = (preset: 'fullstack' | 'compact'): void => {
+    setRolesFeedback(null);
+    setRolesError(null);
+    const firstSecondaryAlias = project.secondaryRepos?.[0]?.alias ?? 'primary';
+    if (preset === 'fullstack') {
+      setRoleTemplatesDraft([
+        {
+          id: makeClientId('role'),
+          handle: 'boss',
+          displayName: '架构师',
+          engineId: pickDefaultEngine('agy'),
+          model: null,
+          repoAlias: 'primary',
+          writable: false,
+          systemPrompt: '负责需求拆解、架构边界确认与编写/评审工程级 PLAN.md。',
+          skillPaths: [],
+        },
+        {
+          id: makeClientId('role'),
+          handle: 'backend',
+          displayName: '后端工程师',
+          engineId: pickDefaultEngine('codex'),
+          model: null,
+          repoAlias: 'primary',
+          writable: true,
+          systemPrompt: '负责主仓库 API 契约、存储层与后端自动化单测。',
+          skillPaths: [],
+        },
+        {
+          id: makeClientId('role'),
+          handle: 'frontend',
+          displayName: '前端工程师',
+          engineId: pickDefaultEngine('claude'),
+          model: null,
+          repoAlias: firstSecondaryAlias,
+          writable: true,
+          systemPrompt: '负责界面组件、交互状态与前端构建/浏览器验收。',
+          skillPaths: [],
+        },
+        {
+          id: makeClientId('role'),
+          handle: 'reviewer',
+          displayName: '审阅顾问',
+          engineId: pickDefaultEngine('claude'),
+          model: null,
+          repoAlias: 'primary',
+          writable: false,
+          systemPrompt: '只读审阅方案完整性、跨仓库接口对齐与改动质量，绝不直接改源码。',
+          skillPaths: [],
+        },
+      ]);
+      return;
+    }
+
+    setRoleTemplatesDraft([
+      {
+        id: makeClientId('role'),
+        handle: 'boss',
+        displayName: '主理人',
+        engineId: pickDefaultEngine('agy'),
+        model: null,
+        repoAlias: 'primary',
+        writable: false,
+        systemPrompt: '负责需求对齐与任务拆解。',
+        skillPaths: [],
+      },
+      {
+        id: makeClientId('role'),
+        handle: 'dev',
+        displayName: '开发者',
+        engineId: pickDefaultEngine('codex'),
+        model: null,
+        repoAlias: 'primary',
+        writable: true,
+        systemPrompt: '负责实现具体功能与单测验证。',
+        skillPaths: [],
+      },
+      {
+        id: makeClientId('role'),
+        handle: 'reviewer',
+        displayName: '审阅员',
+        engineId: pickDefaultEngine('claude'),
+        model: null,
+        repoAlias: 'primary',
+        writable: false,
+        systemPrompt: '只读审阅改动风险并核对验收命令。',
+        skillPaths: [],
+      },
+    ]);
+  };
+
+  const handleSaveRoleTemplates = async (): Promise<void> => {
+    setRolesFeedback(null);
+    setRolesError(null);
+    for (const item of roleTemplatesDraft) {
+      const handle = item.handle.trim();
+      if (!/^[a-zA-Z0-9_-]{2,24}$/.test(handle)) {
+        setRolesError(`成员代号 "${handle}" 格式无效，需为 2~24 位字母/数字/_/-`);
+        return;
+      }
+      if (item.displayName.trim().length === 0) {
+        setRolesError(`成员 @${handle} 的显示名称不能为空`);
+        return;
+      }
+    }
+    setSavingRoles(true);
+    const ok = await updateProject(project.id, { roleTemplates: roleTemplatesDraft });
+    setSavingRoles(false);
+    if (ok) {
+      setRolesFeedback('团队角色模板已保存，新建或切入群聊时自动套用');
+    } else {
+      setRolesError(useCrewStore.getState().errorBanner ?? '保存团队角色模板失败');
     }
   };
 
@@ -382,6 +526,7 @@ export function ProjectSettingsModal(): ReactElement {
           {(
             [
               { id: 'general', label: '常规' },
+              { id: 'roles', label: '团队角色模板' },
               { id: 'git', label: 'Git & Worktree' },
               { id: 'hooks', label: 'Worktree 钩子' },
             ] as const
@@ -659,6 +804,221 @@ export function ProjectSettingsModal(): ReactElement {
                     </button>
                   </div>
                 )}
+              </div>
+            </div>
+          ) : activeTab === 'roles' ? (
+            <div className="space-y-4">
+              <div className="rounded-[6px] border-2 border-[var(--px-line)] bg-[var(--px-surface)] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-[var(--px-ink)]">预设团队模板</div>
+                    <p className="mt-0.5 text-[11px] text-[var(--px-muted)]">
+                      切入「团队 · 群聊模式」时将按此处模板生成常驻成员工位，并注入各自仓库与 Skill 上下文。
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => applyRolePreset('fullstack')}
+                      className="px-btn px-2.5 py-1 text-[11px]"
+                    >
+                      全栈跨仓库预设
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyRolePreset('compact')}
+                      className="px-btn px-2.5 py-1 text-[11px]"
+                    >
+                      单仓库精简预设
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setRoleTemplatesDraft((prev) => [
+                          ...prev,
+                          {
+                            id: makeClientId('role'),
+                            handle: `member_${prev.length + 1}`,
+                            displayName: `协作成员 ${prev.length + 1}`,
+                            engineId: pickDefaultEngine('codex'),
+                            model: null,
+                            repoAlias: 'primary',
+                            writable: true,
+                            systemPrompt: '',
+                            skillPaths: [],
+                          },
+                        ])
+                      }
+                      className="px-btn px-btn--gold px-2.5 py-1 text-[11px]"
+                    >
+                      + 添加角色
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {rolesError !== null ? (
+                <div className="rounded-[5px] border-2 border-[var(--px-red)] bg-[#FDE7E7] px-3 py-2 font-bold text-[#9B2222]">
+                  {rolesError}
+                </div>
+              ) : null}
+              {rolesFeedback !== null ? (
+                <div className="rounded-[5px] border-2 border-[var(--px-green)] bg-[#E7F6EC] px-3 py-2 font-bold text-[#1B6E36]">
+                  {rolesFeedback}
+                </div>
+              ) : null}
+
+              {roleTemplatesDraft.length === 0 ? (
+                <div className="rounded-[6px] border-2 border-dashed border-[var(--px-line)] bg-[var(--px-bg)] p-5 text-center text-[var(--px-muted)]">
+                  尚未配置项目级角色模板。可直接套用上方预设，或在群聊开启时使用系统默认名册。
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {roleTemplatesDraft.map((role, index) => {
+                    const updateItem = (patch: Partial<CrewRoleTemplate>): void => {
+                      setRoleTemplatesDraft((prev) =>
+                        prev.map((item, idx) => (idx === index ? { ...item, ...patch } : item)),
+                      );
+                    };
+                    const repoOptions = ['primary', ...(project.secondaryRepos ?? []).map((r) => r.alias)];
+                    return (
+                      <div
+                        key={role.id}
+                        className="space-y-2.5 rounded-[6px] border-2 border-[var(--px-line)] bg-[var(--px-surface)] p-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--px-line)] pb-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono text-xs font-extrabold text-[var(--px-maroon)]">
+                              @{role.handle || '...'}
+                            </span>
+                            <span className={`px-chip ${role.writable ? 'px-chip--info' : 'px-chip--neutral'}`}>
+                              {role.writable ? '可写源码' : '只读顾问'}
+                            </span>
+                            <span className="px-chip px-chip--neutral font-mono">
+                              {role.repoAlias}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRoleTemplatesDraft((prev) => prev.filter((_, idx) => idx !== index))
+                            }
+                            className="px-btn px-btn--danger px-2 py-0.5 text-[11px]"
+                          >
+                            删除
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          <label className="space-y-1">
+                            <span className="block text-[11px] font-bold text-[var(--px-muted)]">
+                              @Handle（2~24 位字母/数字/_/-）
+                            </span>
+                            <input
+                              type="text"
+                              value={role.handle}
+                              onChange={(e) => updateItem({ handle: e.target.value })}
+                              className="px-input w-full font-mono"
+                            />
+                          </label>
+                          <label className="space-y-1">
+                            <span className="block text-[11px] font-bold text-[var(--px-muted)]">
+                              显示名称
+                            </span>
+                            <input
+                              type="text"
+                              value={role.displayName}
+                              onChange={(e) => updateItem({ displayName: e.target.value })}
+                              className="px-input w-full"
+                            />
+                          </label>
+                          <label className="space-y-1">
+                            <span className="block text-[11px] font-bold text-[var(--px-muted)]">
+                              绑定引擎
+                            </span>
+                            <select
+                              value={role.engineId}
+                              onChange={(e) => updateItem({ engineId: e.target.value })}
+                              className="px-input w-full"
+                            >
+                              {engines.map((engine) => (
+                                <option key={engine.id} value={engine.id}>
+                                  {engine.displayName} ({engine.id})
+                                </option>
+                              ))}
+                              {engines.every((e) => e.id !== role.engineId) ? (
+                                <option value={role.engineId}>{role.engineId}</option>
+                              ) : null}
+                            </select>
+                          </label>
+                          <label className="space-y-1">
+                            <span className="block text-[11px] font-bold text-[var(--px-muted)]">
+                              归属仓库与权限
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <select
+                                value={role.repoAlias}
+                                onChange={(e) => updateItem({ repoAlias: e.target.value })}
+                                className="px-input min-w-0 flex-1 font-mono"
+                              >
+                                {repoOptions.map((alias) => (
+                                  <option key={alias} value={alias}>
+                                    {alias === 'primary' ? 'primary（主仓库）' : alias}
+                                  </option>
+                                ))}
+                              </select>
+                              <select
+                                value={role.writable ? 'write' : 'readonly'}
+                                onChange={(e) => updateItem({ writable: e.target.value === 'write' })}
+                                className="px-input w-28"
+                              >
+                                <option value="write">可写代码</option>
+                                <option value="readonly">只读模式</option>
+                              </select>
+                            </div>
+                          </label>
+                        </div>
+
+                        <label className="block space-y-1">
+                          <span className="block text-[11px] font-bold text-[var(--px-muted)]">
+                            角色专属提示词（System Prompt，首轮自动注入）
+                          </span>
+                          <textarea
+                            rows={2}
+                            value={role.systemPrompt}
+                            onChange={(e) => updateItem({ systemPrompt: e.target.value })}
+                            placeholder="说明该成员职责、编码边界与协作约束…"
+                            className="px-input w-full resize-y"
+                          />
+                        </label>
+
+                        <label className="block space-y-1">
+                          <span className="block text-[11px] font-bold text-[var(--px-muted)]">
+                            引用 Skill / 规范文件路径（每行一个，相对或绝对路径）
+                          </span>
+                          <textarea
+                            rows={2}
+                            value={role.skillPaths.join('\n')}
+                            onChange={(e) => updateItem({ skillPaths: splitNonEmptyLines(e.target.value) })}
+                            placeholder=".agent/skills/frontend/SKILL.md"
+                            className="px-input w-full resize-y font-mono text-[11px]"
+                          />
+                        </label>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="flex justify-end pt-1">
+                <button
+                  type="button"
+                  disabled={savingRoles}
+                  onClick={() => void handleSaveRoleTemplates()}
+                  className="px-btn px-btn--primary px-4"
+                >
+                  {savingRoles ? '保存中…' : '保存角色模板'}
+                </button>
               </div>
             </div>
           ) : activeTab === 'git' ? (

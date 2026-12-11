@@ -290,6 +290,9 @@ export const NormalizedEventTypeSchema = z.enum([
   'review.completed',
   'report.ready',
   'task.landed',
+  // 群聊模式事件：共享消息板气泡与持久化成员状态变更。
+  'board.message',
+  'crew.updated',
 ]);
 export type NormalizedEventType = z.infer<typeof NormalizedEventTypeSchema>;
 
@@ -552,6 +555,111 @@ export const TaskPlansResponseSchema = z.object({
 });
 export type TaskPlansResponse = z.infer<typeof TaskPlansResponseSchema>;
 
+// ---------------------------------------------------------------------------
+// 群聊模式：持久化成员名册与共享消息板（Crew Room）
+// ---------------------------------------------------------------------------
+
+export const CrewMemberStatusSchema = z.enum(['waiting', 'working', 'paused_quota', 'stopped']);
+export type CrewMemberStatus = z.infer<typeof CrewMemberStatusSchema>;
+
+export const CrewMemberSchema = z.object({
+  id: z.string().min(1),
+  taskId: z.string().min(1),
+  handle: z.string().regex(/^[a-zA-Z0-9_-]{2,24}$/),
+  displayName: z.string().min(1),
+  engineId: z.string().min(1),
+  model: z.string().nullable().default(null),
+  repoAlias: z.string().min(1).default('primary'),
+  writable: z.boolean().default(true),
+  systemPrompt: z.string().default(''),
+  skillPaths: z.array(z.string().min(1)).default([]),
+  sessionId: z.string().nullable().default(null),
+  lastReadMsgSeq: z.number().int().nonnegative().default(0),
+  status: CrewMemberStatusSchema,
+  createdAt: z.number().int().nonnegative(),
+  updatedAt: z.number().int().nonnegative(),
+});
+export type CrewMember = z.infer<typeof CrewMemberSchema>;
+
+export const CreateCrewMemberRequestSchema = z.object({
+  handle: z.string().regex(/^[a-zA-Z0-9_-]{2,24}$/),
+  displayName: z.string().min(1),
+  engineId: z.string().min(1),
+  model: z.string().nullable().optional(),
+  repoAlias: z.string().min(1).optional(),
+  writable: z.boolean().optional(),
+  systemPrompt: z.string().optional(),
+  skillPaths: z.array(z.string().min(1)).optional(),
+});
+export type CreateCrewMemberRequest = z.infer<typeof CreateCrewMemberRequestSchema>;
+
+export const UpdateCrewMemberRequestSchema = z.object({
+  handle: z.string().regex(/^[a-zA-Z0-9_-]{2,24}$/).optional(),
+  displayName: z.string().min(1).optional(),
+  engineId: z.string().min(1).optional(),
+  model: z.string().nullable().optional(),
+  repoAlias: z.string().min(1).optional(),
+  writable: z.boolean().optional(),
+  systemPrompt: z.string().optional(),
+  skillPaths: z.array(z.string().min(1)).optional(),
+});
+export type UpdateCrewMemberRequest = z.infer<typeof UpdateCrewMemberRequestSchema>;
+
+export const CrewMembersResponseSchema = z.object({
+  members: z.array(CrewMemberSchema),
+});
+export type CrewMembersResponse = z.infer<typeof CrewMembersResponseSchema>;
+
+export const CrewMemberResponseSchema = z.object({
+  member: CrewMemberSchema,
+});
+export type CrewMemberResponse = z.infer<typeof CrewMemberResponseSchema>;
+
+export const TeamMessageSenderTypeSchema = z.enum(['human', 'member', 'system']);
+export type TeamMessageSenderType = z.infer<typeof TeamMessageSenderTypeSchema>;
+
+export const TeamMessageSchema = z.object({
+  id: z.string().min(1),
+  taskId: z.string().min(1),
+  seq: z.number().int().positive(),
+  senderType: TeamMessageSenderTypeSchema,
+  senderHandle: z.string().min(1),
+  content: z.string().min(1),
+  mentions: z.array(z.string().min(1)).default([]),
+  planId: z.string().min(1).nullable().default(null),
+  hopCount: z.number().int().nonnegative().default(0),
+  createdAt: z.number().int().nonnegative(),
+});
+export type TeamMessage = z.infer<typeof TeamMessageSchema>;
+
+export const PostBoardMessageRequestSchema = z.object({
+  content: z.string().min(1),
+  planId: z.string().min(1).nullable().optional(),
+  senderHandle: z.string().min(1).optional(),
+});
+export type PostBoardMessageRequest = z.infer<typeof PostBoardMessageRequestSchema>;
+
+export const TeamMessagesResponseSchema = z.object({
+  messages: z.array(TeamMessageSchema),
+});
+export type TeamMessagesResponse = z.infer<typeof TeamMessagesResponseSchema>;
+
+export const TeamMessageResponseSchema = z.object({
+  message: TeamMessageSchema,
+});
+export type TeamMessageResponse = z.infer<typeof TeamMessageResponseSchema>;
+
+export const DispatchPlanToWorkflowRequestSchema = z.object({
+  autoApprove: z.boolean().optional(),
+});
+export type DispatchPlanToWorkflowRequest = z.infer<typeof DispatchPlanToWorkflowRequestSchema>;
+
+export const DispatchPlanToWorkflowResponseSchema = z.object({
+  task: TaskSchema,
+  plan: TaskPlanSchema,
+});
+export type DispatchPlanToWorkflowResponse = z.infer<typeof DispatchPlanToWorkflowResponseSchema>;
+
 export const ProjectGitRemoteSchema = z.object({
   name: z.string().min(1),
   url: z.string().min(1),
@@ -636,6 +744,7 @@ export type SendMessageRequest = z.infer<typeof SendMessageRequestSchema>;
 
 export const UpdateModeRequestSchema = z.object({
   orchestrationMode: OrchestrationModeSchema,
+  teamSubMode: TeamSubModeSchema.optional(),
 });
 export type UpdateModeRequest = z.infer<typeof UpdateModeRequestSchema>;
 

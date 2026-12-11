@@ -53,6 +53,8 @@ describe('CLI 适配器原生 Plan / Readonly 模式参数与降级重试', () =
       makeBaseOptions({ executionMode: 'readonly', sessionId: 'thread-1' }),
     );
     expect(codexResumePlan).toContain('sandbox_mode="read-only"');
+    expect(codexResumePlan.indexOf('-C')).toBeGreaterThan(-1);
+    expect(codexResumePlan.indexOf('-C')).toBeLessThan(codexResumePlan.indexOf('resume'));
 
     const piPlan = buildPiArgs(makeBaseOptions({ executionMode: 'plan' }), 'sess-1');
     expect(piPlan).toContain('--tools');

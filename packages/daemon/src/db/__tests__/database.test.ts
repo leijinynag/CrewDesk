@@ -407,4 +407,69 @@ describe('CrewDatabase 与 CrewRepositories', () => {
       db.close();
     }
   });
+
+  it('crew_members 与 team_messages 支持 CRUD、afterSeq 增量查询与级联删除', () => {
+    const { db, repos } = setup();
+    try {
+      const task = repos.createTask(
+        makeTask({ id: 'task-crew-1', orchestrationMode: 'multi', teamSubMode: 'group_chat' }),
+      );
+      const member = repos.createCrewMember({
+        id: 'm-1',
+        taskId: task.id,
+        handle: 'backend',
+        displayName: '后端工程师',
+        engineId: 'codex',
+        model: null,
+        repoAlias: 'primary',
+        writable: true,
+        systemPrompt: '负责 REST 接口',
+        skillPaths: ['.agent/skills/api/SKILL.md'],
+        sessionId: null,
+        lastReadMsgSeq: 0,
+        status: 'waiting',
+        createdAt: 100,
+        updatedAt: 100,
+      });
+      expect(member.handle).toBe('backend');
+      expect(repos.getCrewMemberByHandle(task.id, 'BackEnd')?.id).toBe('m-1');
+
+      const updatedMember = repos.updateCrewMember('m-1', {
+        status: 'working',
+        sessionId: 'sess-be-1',
+        lastReadMsgSeq: 2,
+        updatedAt: 110,
+      });
+      expect(updatedMember?.status).toBe('working');
+      expect(updatedMember?.sessionId).toBe('sess-be-1');
+      expect(updatedMember?.lastReadMsgSeq).toBe(2);
+
+      const m1 = repos.createTeamMessage({
+        taskId: task.id,
+        senderType: 'human',
+        senderHandle: 'human',
+        content: '@backend 请核对接口字段',
+        mentions: ['backend'],
+        planId: null,
+        hopCount: 0,
+      });
+      const m2 = repos.createTeamMessage({
+        taskId: task.id,
+        senderType: 'member',
+        senderHandle: 'backend',
+        content: '收到，已补充字段 @human',
+        mentions: ['human'],
+        planId: null,
+        hopCount: 1,
+      });
+      expect([m1.seq, m2.seq]).toEqual([1, 2]);
+      expect(repos.listTeamMessages(task.id, 1).map((m) => m.seq)).toEqual([2]);
+
+      repos.deleteTask(task.id);
+      expect(repos.listCrewMembers(task.id)).toHaveLength(0);
+      expect(repos.listTeamMessages(task.id)).toHaveLength(0);
+    } finally {
+      db.close();
+    }
+  });
 });

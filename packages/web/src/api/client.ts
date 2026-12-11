@@ -1,9 +1,15 @@
 import {
   ApprovePlanRequestSchema,
+  CreateCrewMemberRequestSchema,
   CreateProjectRequestSchema,
   CreateTaskPlanRequestSchema,
   CreateTaskRequestSchema,
+  CrewMemberResponseSchema,
+  CrewMemberSchema,
+  CrewMembersResponseSchema,
   DiffSnapshotSchema,
+  DispatchPlanToWorkflowRequestSchema,
+  DispatchPlanToWorkflowResponseSchema,
   EngineProfileSchema,
   ExternalAppInfoSchema,
   GenerateReportRequestSchema,
@@ -18,6 +24,7 @@ import {
   OpenExternalResponseSchema,
   OrchestrationModeSchema,
   PickDirectoryResponseSchema,
+  PostBoardMessageRequestSchema,
   ProjectGitInfoSchema,
   ProjectSchema,
   PruneWorktreeRequestSchema,
@@ -27,16 +34,25 @@ import {
   TaskPlanSchema,
   TaskPlansResponseSchema,
   TaskSchema,
+  TeamMessageResponseSchema,
+  TeamMessageSchema,
+  TeamMessagesResponseSchema,
+  TeamSubModeSchema,
+  UpdateCrewMemberRequestSchema,
   UpdateModeRequestSchema,
   UpdateProjectRequestSchema,
   UpdateTaskConfigRequestSchema,
   UpdateTaskPlanRequestSchema,
   parseOrThrow,
   type ApprovePlanRequest,
+  type CreateCrewMemberRequest,
   type CreateProjectRequest,
   type CreateTaskPlanRequest,
   type CreateTaskRequest,
+  type CrewMember,
   type DiffSnapshot,
+  type DispatchPlanToWorkflowRequest,
+  type DispatchPlanToWorkflowResponse,
   type EngineProfile,
   type ExternalAppInfo,
   type GenerateReportRequest,
@@ -51,6 +67,7 @@ import {
   type OpenExternalResponse,
   type OrchestrationMode,
   type PickDirectoryResponse,
+  type PostBoardMessageRequest,
   type Project,
   type ProjectGitInfo,
   type PruneWorktreeRequest,
@@ -58,6 +75,9 @@ import {
   type Task,
   type TaskNode,
   type TaskPlan,
+  type TeamMessage,
+  type TeamSubMode,
+  type UpdateCrewMemberRequest,
   type UpdateProjectRequest,
   type UpdateTaskConfigRequest,
   type UpdateTaskPlanRequest,
@@ -115,6 +135,8 @@ const TaskDetailResponseSchema = z.object({
   diff: DiffSnapshotSchema,
   handoffs: z.array(HandoffBundleSchema).optional(),
   plans: z.array(TaskPlanSchema).optional(),
+  crewMembers: z.array(CrewMemberSchema).optional(),
+  boardMessages: z.array(TeamMessageSchema).optional(),
 });
 const SendMessageResponseSchema = z.object({ task: TaskSchema, node: TaskNodeSchema });
 const StopResponseSchema = z.object({ ok: z.literal(true), stopped: z.boolean() });
@@ -137,6 +159,8 @@ export interface TaskDetailResponse {
   diff: DiffSnapshot;
   handoffs?: HandoffBundle[];
   plans?: TaskPlan[];
+  crewMembers?: CrewMember[];
+  boardMessages?: TeamMessage[];
 }
 
 export interface SendMessageResponse {
@@ -277,8 +301,15 @@ export function fetchTaskDetail(taskId: string): Promise<TaskDetailResponse> {
   );
 }
 
-export function updateTaskMode(taskId: string, mode: OrchestrationMode): Promise<{ task: Task }> {
-  const parsed = UpdateModeRequestSchema.parse({ orchestrationMode: OrchestrationModeSchema.parse(mode) });
+export function updateTaskMode(
+  taskId: string,
+  mode: OrchestrationMode,
+  teamSubMode?: TeamSubMode,
+): Promise<{ task: Task }> {
+  const parsed = UpdateModeRequestSchema.parse({
+    orchestrationMode: OrchestrationModeSchema.parse(mode),
+    ...(teamSubMode === undefined ? {} : { teamSubMode: TeamSubModeSchema.parse(teamSubMode) }),
+  });
   return requestJson(
     `/api/tasks/${encodeURIComponent(taskId)}/mode`,
     { method: 'PATCH', body: JSON.stringify(parsed) },
@@ -488,5 +519,109 @@ export function updateTaskPlan(
     { method: 'PATCH', body: JSON.stringify(parsed) },
     TaskPlanResponseSchema,
     'TaskPlanResponse',
+  );
+}
+
+/** 将群聊共创的 PLAN.md 一键转入工作流模式审批与 DAG 执行。 */
+export function dispatchPlanToWorkflow(
+  taskId: string,
+  planId: string,
+  req: DispatchPlanToWorkflowRequest = {},
+): Promise<DispatchPlanToWorkflowResponse> {
+  const parsed = DispatchPlanToWorkflowRequestSchema.parse(req);
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}/plans/${encodeURIComponent(planId)}/dispatch-workflow`,
+    { method: 'POST', body: JSON.stringify(parsed) },
+    DispatchPlanToWorkflowResponseSchema,
+    'DispatchPlanToWorkflowResponse',
+  );
+}
+
+/** 获取群聊持久化成员名册。 */
+export function fetchCrewMembers(taskId: string): Promise<{ members: CrewMember[] }> {
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}/crew`,
+    { method: 'GET' },
+    CrewMembersResponseSchema,
+    'CrewMembersResponse',
+  );
+}
+
+/** 新增群聊成员。 */
+export function createCrewMember(
+  taskId: string,
+  req: CreateCrewMemberRequest,
+): Promise<{ member: CrewMember }> {
+  const parsed = CreateCrewMemberRequestSchema.parse(req);
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}/crew`,
+    { method: 'POST', body: JSON.stringify(parsed) },
+    CrewMemberResponseSchema,
+    'CrewMemberResponse',
+  );
+}
+
+/** 更新群聊成员配置。 */
+export function updateCrewMember(
+  taskId: string,
+  memberId: string,
+  req: UpdateCrewMemberRequest,
+): Promise<{ member: CrewMember }> {
+  const parsed = UpdateCrewMemberRequestSchema.parse(req);
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}/crew/${encodeURIComponent(memberId)}`,
+    { method: 'PATCH', body: JSON.stringify(parsed) },
+    CrewMemberResponseSchema,
+    'CrewMemberResponse',
+  );
+}
+
+/** 移除群聊成员。 */
+export function deleteCrewMember(taskId: string, memberId: string): Promise<{ ok: true }> {
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}/crew/${encodeURIComponent(memberId)}`,
+    { method: 'DELETE' },
+    DeleteResponseSchema,
+    'DeleteCrewMemberResponse',
+  );
+}
+
+/** 停止正在工作的群聊成员。 */
+export function stopCrewMember(
+  taskId: string,
+  memberId: string,
+): Promise<{ ok: true; stopped: boolean }> {
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}/crew/${encodeURIComponent(memberId)}/stop`,
+    { method: 'POST' },
+    StopResponseSchema,
+    'StopCrewMemberResponse',
+  );
+}
+
+/** 获取群聊共享消息板消息。 */
+export function fetchBoardMessages(
+  taskId: string,
+  afterSeq = 0,
+): Promise<{ messages: TeamMessage[] }> {
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}/board/messages?afterSeq=${afterSeq}`,
+    { method: 'GET' },
+    TeamMessagesResponseSchema,
+    'TeamMessagesResponse',
+  );
+}
+
+/** 人类在群聊共享消息板发言并解析 `@mention`。 */
+export function postBoardMessage(
+  taskId: string,
+  req: PostBoardMessageRequest,
+): Promise<{ message: TeamMessage }> {
+  const parsed = PostBoardMessageRequestSchema.parse(req);
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}/board/messages`,
+    { method: 'POST', body: JSON.stringify(parsed) },
+    TeamMessageResponseSchema,
+    'TeamMessageResponse',
   );
 }

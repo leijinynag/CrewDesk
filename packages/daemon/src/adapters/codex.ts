@@ -252,11 +252,12 @@ export function buildCodexArgs(
   }
   return [
     'exec',
+    // `-C` 属于 `exec` 层全局目录选项，必须放在 `resume` 子命令前，否则 `codex exec resume` 会报 unexpected argument '-C'。
+    '-C',
+    options.cwd,
     'resume',
     options.sessionId,
     '--json',
-    '-C',
-    options.cwd,
     ...(readonlyMode ? ['-c', 'sandbox_mode="read-only"'] : []),
     ...(model !== undefined ? ['-m', model] : []),
     ...extraArgs,

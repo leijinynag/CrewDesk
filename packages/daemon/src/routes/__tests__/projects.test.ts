@@ -173,4 +173,74 @@ describe('Projects API 与存量任务回填', () => {
     });
     expect(badTaskRes.status).toBe(400);
   });
+
+  it('PATCH /api/projects/:id 校验角色模板 handle 唯一性/保留名与 repoAlias 合法性', async () => {
+    const repo = createTempGitRepo();
+    const feRepo = createTempGitRepo();
+    const handle = await startDaemonServer({ port: 0, dbPath: ':memory:', heartbeatIntervalMs: 60_000 });
+    handles.push(handle);
+    const baseUrl = `http://127.0.0.1:${handle.port}`;
+
+    const createRes = await fetch(`${baseUrl}/api/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rootPath: repo, name: '角色模板项目' }),
+    });
+    expect(createRes.status).toBe(201);
+    const { project } = (await createRes.json()) as { project: Project };
+
+    // 1. 合法跨仓库角色模板应保存成功
+    const okRes = await fetch(`${baseUrl}/api/projects/${project.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        secondaryRepos: [{ id: 'sec-fe', alias: 'frontend', rootPath: feRepo, isGitRepo: true }],
+        roleTemplates: [
+          {
+            id: 'r1',
+            handle: 'boss',
+            displayName: '架构师',
+            engineId: 'agy',
+            model: null,
+            repoAlias: 'primary',
+            writable: false,
+            systemPrompt: '负责拆分方案',
+            skillPaths: [],
+          },
+          {
+            id: 'r2',
+            handle: 'fe-dev',
+            displayName: '前端',
+            engineId: 'claude',
+            model: null,
+            repoAlias: 'frontend',
+            writable: true,
+            systemPrompt: '负责前端页面',
+            skillPaths: ['.agent/skills/web/SKILL.md'],
+          },
+        ],
+      }),
+    });
+    expect(okRes.status).toBe(200);
+    const okBody = (await okRes.json()) as { project: Project };
+    expect(okBody.project.roleTemplates).toHaveLength(2);
+    expect(okBody.project.roleTemplates?.[1]?.repoAlias).toBe('frontend');
+
+    // 2. 系统保留代号 'human'、大小写重名与未知 repoAlias 均返回 400
+    for (const badTemplates of [
+      [{ id: 'b1', handle: 'human', displayName: 'x', engineId: 'pi', model: null, repoAlias: 'primary', writable: true, systemPrompt: '', skillPaths: [] }],
+      [
+        { id: 'b1', handle: 'Boss', displayName: 'x', engineId: 'pi', model: null, repoAlias: 'primary', writable: false, systemPrompt: '', skillPaths: [] },
+        { id: 'b2', handle: 'boss', displayName: 'y', engineId: 'pi', model: null, repoAlias: 'primary', writable: false, systemPrompt: '', skillPaths: [] },
+      ],
+      [{ id: 'b1', handle: 'worker', displayName: 'x', engineId: 'pi', model: null, repoAlias: 'unknown-repo', writable: true, systemPrompt: '', skillPaths: [] }],
+    ]) {
+      const badRes = await fetch(`${baseUrl}/api/projects/${project.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roleTemplates: badTemplates }),
+      });
+      expect(badRes.status).toBe(400);
+    }
+  });
 });

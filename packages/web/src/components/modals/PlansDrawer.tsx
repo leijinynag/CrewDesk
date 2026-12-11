@@ -24,11 +24,15 @@ export function PlansDrawer(): ReactElement {
   const activeTaskId = useCrewStore((state) => state.activeTaskId);
   const plansDrawerOpen = useCrewStore((state) => state.plansDrawerOpen);
   const savingPlan = useCrewStore((state) => state.savingPlan);
+  const dispatchingPlan = useCrewStore((state) => state.dispatchingPlan);
+  const postingBoardMessage = useCrewStore((state) => state.postingBoardMessage);
   const tasks = useCrewStore((state) => state.tasks);
   const plansByTask = useCrewStore((state) => state.plansByTask);
   const closePlansDrawer = useCrewStore((state) => state.closePlansDrawer);
   const createTaskPlan = useCrewStore((state) => state.createTaskPlan);
   const updateTaskPlan = useCrewStore((state) => state.updateTaskPlan);
+  const requestPlanReviewInChat = useCrewStore((state) => state.requestPlanReviewInChat);
+  const dispatchPlanToWorkflow = useCrewStore((state) => state.dispatchPlanToWorkflow);
 
   const task = tasks.find((t) => t.id === activeTaskId);
   const plans: TaskPlan[] = activeTaskId === null ? [] : (plansByTask[activeTaskId] ?? []);
@@ -308,21 +312,47 @@ export function PlansDrawer(): ReactElement {
                         </button>
                       </>
                     ) : (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSavedTip(null);
-                          if (selectedPlan !== null) {
-                            setDraftTitle(selectedPlan.title);
-                            setDraftMarkdown(selectedPlan.markdownContent);
-                          }
-                          setEditMode(true);
-                        }}
+                      <>
+                        {selectedPlan !== null ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={postingBoardMessage || dispatchingPlan}
+                              onClick={() => void requestPlanReviewInChat(selectedPlan)}
+                              className="px-btn py-1"
+                              title="自动切入群聊并 @成员 评审本版方案"
+                            >
+                              <PixelIcon name="send" size={11} />
+                              <span>{postingBoardMessage ? '发起中…' : '@ 成员评审'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={dispatchingPlan || postingBoardMessage}
+                              onClick={() => void dispatchPlanToWorkflow(task.id, selectedPlan.id)}
+                              className="px-btn px-btn--gold py-1"
+                              title="将本版 PLAN.md 转入工作流审批并派发 DAG 执行"
+                            >
+                              <PixelIcon name="spark" size={11} />
+                              <span>{dispatchingPlan ? '转入中…' : '转入工作流执行'}</span>
+                            </button>
+                          </>
+                        ) : null}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSavedTip(null);
+                            if (selectedPlan !== null) {
+                              setDraftTitle(selectedPlan.title);
+                              setDraftMarkdown(selectedPlan.markdownContent);
+                            }
+                            setEditMode(true);
+                          }}
                         className="px-btn py-1"
                       >
                         <PixelIcon name="edit" size={11} />
                         <span>编辑源码</span>
                       </button>
+                      </>
                     )}
                   </div>
                 </div>

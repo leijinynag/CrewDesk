@@ -5,6 +5,7 @@ import type { EngineProfile, Task, TaskNode } from '@crewdesk/shared';
 import { useOfficeEffects } from '../../hooks/useOfficeEffects';
 import { useCrewStore } from '../../stores/useCrewStore';
 import {
+  computeGroupChatLayout,
   computeOfficeLayout,
   deriveAgentActivity,
   deriveLiveBubble,
@@ -27,6 +28,7 @@ export function OfficeScene(): ReactElement | null {
   const engines = useCrewStore((state) => state.engines);
   const nodesByTask = useCrewStore((state) => state.nodesByTask);
   const eventsByTask = useCrewStore((state) => state.eventsByTask);
+  const crewByTask = useCrewStore((state) => state.crewByTask);
   const openChatNodeIdsByTask = useCrewStore((state) => state.openChatNodeIdsByTask);
   const officeHeight = useCrewStore((state) => state.officeHeight);
   const officeCollapsed = useCrewStore((state) => state.officeCollapsed);
@@ -40,10 +42,17 @@ export function OfficeScene(): ReactElement | null {
   const task = tasks.find((item) => item.id === activeTaskId);
   const nodes = activeTaskId === null ? [] : (nodesByTask[activeTaskId] ?? []);
   const events = activeTaskId === null ? [] : (eventsByTask[activeTaskId] ?? []);
+  const crewMembers = activeTaskId === null ? [] : (crewByTask[activeTaskId] ?? []);
   const openIds = activeTaskId === null ? [] : (openChatNodeIdsByTask[activeTaskId] ?? []);
 
   const isMulti = task?.orchestrationMode === 'multi';
-  const slots = task !== undefined && isMulti ? computeOfficeLayout(nodes, task.multiAgentConfig) : [];
+  const isGroupChat = isMulti && task?.teamSubMode === 'group_chat';
+  const slots =
+    task === undefined || !isMulti
+      ? []
+      : isGroupChat
+        ? computeGroupChatLayout(crewMembers, nodes)
+        : computeOfficeLayout(nodes, task.multiAgentConfig);
   const effects = useOfficeEffects(isMulti ? activeTaskId : null, events, slots);
 
   if (task === undefined || activeTaskId === null) return null;
@@ -165,6 +174,7 @@ export function OfficeScene(): ReactElement | null {
                   engine={engine}
                   node={slot.node}
                   standbyLabel={slot.standbyLabel}
+                  handleBadge={slot.handleBadge}
                   activity={activity}
                   bubble={bubble}
                   isOpen={isOpen}

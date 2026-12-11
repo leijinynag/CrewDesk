@@ -92,6 +92,8 @@ function makeState(overrides: Partial<CrewDataState> = {}): CrewDataState {
     diffByTask: {},
     handoffsByTask: {},
     plansByTask: {},
+    crewByTask: {},
+    boardMessagesByTask: {},
     sseStatus: 'disconnected',
     probing: false,
     creatingProject: false,
@@ -117,6 +119,8 @@ function makeState(overrides: Partial<CrewDataState> = {}): CrewDataState {
     reportModalOpen: false,
     plansDrawerOpen: false,
     savingPlan: false,
+    postingBoardMessage: false,
+    dispatchingPlan: false,
     generatingReport: false,
     landingBusy: false,
     lastLandResult: null,
@@ -448,5 +452,55 @@ describe('reduceTaskEvent', () => {
     expect(useCrewStore.getState().plansDrawerOpen).toBe(true);
     useCrewStore.getState().closePlansDrawer();
     expect(useCrewStore.getState().plansDrawerOpen).toBe(false);
+  });
+
+  it('reduceTaskEvent 幂等归并群聊 board.message 与 crew.updated 事件', () => {
+    const initial = makeState({ tasks: [{ ...multiTask, teamSubMode: 'group_chat' }] });
+    const memberPayload = {
+      id: 'mem-1',
+      taskId: 'task-multi',
+      handle: 'backend',
+      displayName: '后端',
+      engineId: 'codex',
+      model: null,
+      repoAlias: 'primary',
+      writable: true,
+      systemPrompt: '',
+      skillPaths: [],
+      sessionId: null,
+      lastReadMsgSeq: 0,
+      status: 'working',
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    const crewEvt = makeEvent(1, 'crew.updated', { member: memberPayload }, { taskId: 'task-multi' });
+    const afterCrew = reduceTaskEvent(initial, crewEvt);
+    expect(afterCrew.crewByTask['task-multi']).toHaveLength(1);
+    expect(afterCrew.crewByTask['task-multi']?.[0]?.status).toBe('working');
+
+    const msgEvt = makeEvent(
+      2,
+      'board.message',
+      {
+        message: {
+          id: 'msg-1',
+          taskId: 'task-multi',
+          seq: 1,
+          senderType: 'human',
+          senderHandle: 'human',
+          content: '@backend 对齐接口',
+          mentions: ['backend'],
+          planId: null,
+          hopCount: 0,
+          createdAt: 10,
+        },
+      },
+      { taskId: 'task-multi' },
+    );
+    const afterMsg = reduceTaskEvent(afterCrew, msgEvt);
+    expect(afterMsg.boardMessagesByTask['task-multi']).toHaveLength(1);
+    expect(afterMsg.boardMessagesByTask['task-multi']?.[0]?.mentions).toEqual(['backend']);
+    // 相同 seq 重放必须幂等
+    expect(reduceTaskEvent(afterMsg, msgEvt).boardMessagesByTask['task-multi']).toHaveLength(1);
   });
 });

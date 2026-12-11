@@ -31,6 +31,11 @@ import {
   TaskBusyError,
   TaskNotFoundError,
 } from './orchestrator/singleRunner.js';
+import {
+  CrewMemberNotFoundError,
+  CrewValidationError,
+  TeamBoardRouter,
+} from './orchestrator/teamBoardRouter.js';
 import { registerEngineRoutes } from './routes/engines.js';
 import { registerProjectRoutes } from './routes/projects.js';
 import { registerSystemRoutes } from './routes/system.js';
@@ -55,6 +60,7 @@ export interface DaemonAppDeps {
   dagScheduler?: DagScheduler;
   reviewRunner?: ReviewRunner;
   multiOrchestrator?: MultiAgentOrchestrator;
+  teamBoardRouter?: TeamBoardRouter;
   handoffService?: HandoffService;
   reportGenerator?: ReportGenerator;
   reportsDir?: string;
@@ -86,6 +92,7 @@ export interface DaemonServerHandle {
   singleRunner: SingleAgentRunner;
   bossPlanner: BossPlanner;
   multiOrchestrator: MultiAgentOrchestrator;
+  teamBoardRouter: TeamBoardRouter;
   handoffService: HandoffService;
   reportGenerator: ReportGenerator;
   port: number;
@@ -157,6 +164,17 @@ export function createDaemonApp(deps: DaemonAppDeps): Hono {
     });
     bossPlanner = multiOrchestrator.bossPlanner;
   }
+
+  const teamBoardRouter =
+    deps.teamBoardRouter ??
+    new TeamBoardRouter({
+      repos,
+      eventBus,
+      registry,
+      processManager,
+      diffWatcher,
+      multiOrchestrator,
+    });
 
   const handoffService =
     deps.handoffService ??
@@ -237,7 +255,8 @@ export function createDaemonApp(deps: DaemonAppDeps): Hono {
       error instanceof EngineNotFoundError ||
       error instanceof AdapterNotAvailableError ||
       error instanceof LandingUnsupportedError ||
-      error instanceof UnsafeWorktreePruneError
+      error instanceof UnsafeWorktreePruneError ||
+      error instanceof CrewValidationError
     ) {
       return c.json({ error: 'bad_request', message: error.message }, 400);
     }
@@ -248,6 +267,10 @@ export function createDaemonApp(deps: DaemonAppDeps): Hono {
 
     if (error instanceof NodeNotFoundError) {
       return c.json({ error: 'node_not_found', message: error.message }, 404);
+    }
+
+    if (error instanceof CrewMemberNotFoundError) {
+      return c.json({ error: 'crew_member_not_found', message: error.message }, 404);
     }
 
     if (error instanceof TaskPlanNotFoundError) {
@@ -303,6 +326,7 @@ export function createDaemonApp(deps: DaemonAppDeps): Hono {
     diffWatcher,
     singleRunner,
     multiOrchestrator,
+    teamBoardRouter,
     handoffService,
     reportGenerator,
     patchesDir: deps.patchesDir,
@@ -512,6 +536,14 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
     reviewRunner,
   });
   const bossPlanner = multiOrchestrator.bossPlanner;
+  const teamBoardRouter = new TeamBoardRouter({
+    repos,
+    eventBus,
+    registry,
+    processManager,
+    diffWatcher,
+    multiOrchestrator,
+  });
   const handoffService = new HandoffService({
     repos,
     eventBus,
@@ -541,6 +573,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
     dagScheduler,
     reviewRunner,
     multiOrchestrator,
+    teamBoardRouter,
     handoffService,
     reportGenerator,
     reportsDir: options.reportsDir,
@@ -606,6 +639,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
   registerCleanup(() => singleRunner.stopAll());
   registerCleanup(() => bossPlanner.stopAll());
   registerCleanup(() => multiOrchestrator.stopAll());
+  registerCleanup(() => teamBoardRouter.stopAll());
   registerCleanup(() => processManager.killAll());
   registerCleanup(() => diffWatcher.closeAll());
 
@@ -621,6 +655,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
     singleRunner,
     bossPlanner,
     multiOrchestrator,
+    teamBoardRouter,
     handoffService,
     reportGenerator,
     port,

@@ -13,6 +13,7 @@ interface AgentDeskProps {
   engine: EngineProfile | undefined;
   node: TaskNode | null;
   standbyLabel?: string;
+  handleBadge?: string;
   activity: AgentActivity;
   bubble: LiveBubble | null;
   isOpen: boolean;
@@ -29,6 +30,7 @@ export function AgentDesk({
   engine,
   node,
   standbyLabel,
+  handleBadge,
   activity,
   bubble,
   isOpen,
@@ -36,7 +38,7 @@ export function AgentDesk({
   compact = false,
 }: AgentDeskProps): ReactElement {
   const adapter = engine?.adapterType ?? 'custom';
-  const name = engine?.displayName ?? node?.engineId ?? standbyLabel ?? ROLE_LABEL[role];
+  const name = standbyLabel ?? engine?.displayName ?? node?.engineId ?? ROLE_LABEL[role];
   const isStandby = node === null;
   const isQuota = activity === 'quota' && node !== null;
   const needsAttention = activity === 'awaiting_approval';
@@ -155,9 +157,9 @@ export function AgentDesk({
           </svg>
         </div>
 
-        {/* 工位铭牌：角色 + 引擎名 */}
+        {/* 工位铭牌：角色/代号 + 显示名 */}
         <div className="mt-0.5 flex items-center gap-1 rounded border border-[var(--px-border)]/45 bg-[var(--px-surface)]/95 px-1.5 py-0.5 text-[10px] leading-none shadow-[1px_1px_0px_var(--px-border)]">
-          <span className="font-extrabold text-[var(--px-maroon)]">{ROLE_LABEL[role]}</span>
+          <span className="font-extrabold text-[var(--px-maroon)]">{handleBadge ?? ROLE_LABEL[role]}</span>
           <span className="max-w-[74px] truncate font-semibold text-[var(--px-ink)]">{name}</span>
           {isOpen ? <span className="h-1.5 w-1.5 rounded-full bg-[var(--px-maroon)]" /> : null}
           {isQuota ? (

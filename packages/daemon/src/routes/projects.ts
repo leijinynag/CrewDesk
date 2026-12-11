@@ -6,6 +6,7 @@ import {
   PruneWorktreeRequestSchema,
   UpdateProjectRequestSchema,
   parseOrThrow,
+  type CrewRoleTemplate,
   type SecondaryRepo,
 } from '@crewdesk/shared';
 import type { Hono } from 'hono';
@@ -58,6 +59,44 @@ async function normalizeAndValidateSecondaryRepos(
   }
 
   return validated;
+}
+
+const RESERVED_HANDLES = new Set(['human', 'all', 'system']);
+
+function normalizeAndValidateRoleTemplates(
+  templates: readonly CrewRoleTemplate[],
+  secondaryRepos: readonly SecondaryRepo[],
+): CrewRoleTemplate[] {
+  const validAliases = new Set<string>(['primary', ...secondaryRepos.map((r) => r.alias)]);
+  const seenHandles = new Set<string>();
+  const normalized: CrewRoleTemplate[] = [];
+
+  for (const tpl of templates) {
+    const handle = tpl.handle.trim();
+    const lower = handle.toLowerCase();
+    if (RESERVED_HANDLES.has(lower)) {
+      throw new Error(`角色代号 "@${handle}" 为系统保留名称，请换用其他代号`);
+    }
+    if (seenHandles.has(lower)) {
+      throw new Error(`角色代号 "@${handle}" 在项目内重复（大小写不敏感）`);
+    }
+    seenHandles.add(lower);
+
+    const repoAlias = tpl.repoAlias.trim() || 'primary';
+    if (!validAliases.has(repoAlias)) {
+      throw new Error(`角色 "@${handle}" 绑定的仓库别名 "${repoAlias}" 未在项目中配置`);
+    }
+
+    normalized.push({
+      ...tpl,
+      handle,
+      displayName: tpl.displayName.trim(),
+      repoAlias,
+      skillPaths: tpl.skillPaths.map((p) => p.trim()).filter((p) => p.length > 0),
+    });
+  }
+
+  return normalized;
 }
 
 /**
@@ -139,6 +178,21 @@ export function registerProjectRoutes(app: Hono, deps: ProjectRouteDeps): void {
       }
     }
 
+    let normalizedRoleTemplates: CrewRoleTemplate[] | undefined;
+    if (req.roleTemplates !== undefined) {
+      try {
+        normalizedRoleTemplates = normalizeAndValidateRoleTemplates(
+          req.roleTemplates,
+          normalizedSecondary ?? existing.secondaryRepos ?? [],
+        );
+      } catch (error) {
+        return c.json(
+          { error: 'bad_request', message: error instanceof Error ? error.message : String(error) },
+          400,
+        );
+      }
+    }
+
     const updated = repos.updateProject(projectId, {
       ...(req.name === undefined ? {} : { name: req.name.trim() }),
       ...(req.pinned === undefined ? {} : { pinned: req.pinned }),
@@ -147,7 +201,7 @@ export function registerProjectRoutes(app: Hono, deps: ProjectRouteDeps): void {
       ...(req.worktreeIsolationMode === undefined
         ? {}
         : { worktreeIsolationMode: req.worktreeIsolationMode }),
-      ...(req.roleTemplates === undefined ? {} : { roleTemplates: req.roleTemplates }),
+      ...(normalizedRoleTemplates === undefined ? {} : { roleTemplates: normalizedRoleTemplates }),
       updatedAt: Date.now(),
     });
 

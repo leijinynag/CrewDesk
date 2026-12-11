@@ -65,7 +65,7 @@
 **阶段目标**：在团队模式下新增 **「群聊模式」** 与工作流模式并存；支持项目级角色模板（含跨仓库绑定与专属 Prompt/Skill）；进入群聊全员常驻工位休眠待命，通过共享消息板 + 显式 `@mention` 唤醒持久化 `sessionId` 成员实时讨论、共创 `PLAN.md`，并支持一键转入工作流执行。
 
 ### 2.1 角色模板/Skill 与持久化成员存储
-- [ ] **MA-2-01 新增 `crew_members`、`team_messages` 表与项目级角色模板配置**
+- [x] **MA-2-01 新增 `crew_members`、`team_messages` 表与项目级角色模板配置**
   - **依赖**：`MA-1-01`
   - **范围**：
     - 在 `protocol.ts` 定义 `CrewMemberSchema`、`TeamMessageSchema`、`PostBoardMessageRequestSchema`、`BoardEvent` 类型。
@@ -74,7 +74,7 @@
   - **验收标准**：角色模板保存/加载与双表 CRUD 单测全绿，支持跨仓库别名绑定校验。
 
 ### 2.2 共享消息板路由器与一键转工作流桥接
-- [ ] **MA-2-02 实现 `TeamBoardRouter` 核心状态机与 `@mention` 唤醒路由**
+- [x] **MA-2-02 实现 `TeamBoardRouter` 核心状态机与 `@mention` 唤醒路由**
   - **依赖**：`MA-1-02`, `MA-2-01`
   - **范围**：
     - 新增 `packages/daemon/src/orchestrator/teamBoardRouter.ts`：
@@ -84,7 +84,7 @@
     - 暴露 REST 接口：`GET/POST /api/tasks/:id/board/messages`、`GET/POST/PATCH/DELETE /api/tasks/:id/crew`、`PATCH /api/tasks/:id/mode`（扩展 `teamSubMode`）。
   - **验收标准**：新增 `teamBoardRouter.test.ts`，覆盖显式 `@` 唤醒、无 `@` 不唤醒、串行收件箱合并、跨仓库并发免隔离与持久化 `sessionId` 续接。
 
-- [ ] **MA-2-03 实现群聊 `PLAN.md` 共创评审与一键转入工作流执行**
+- [x] **MA-2-03 实现群聊 `PLAN.md` 共创评审与一键转入工作流执行**
   - **依赖**：`MA-1-04`, `MA-2-02`
   - **范围**：
     - 支持成员在群聊中产出或修订指定 `planId` 的 `PLAN.md` 并同步回 `task_plans` 表与磁盘文件。
@@ -92,7 +92,7 @@
   - **验收标准**：集成测试验证“群聊起草 Plan → `@reviewer` 提意见 → `@boss` 修订 → 一键转入工作流跑通 DAG”端到端闭环。
 
 ### 2.3 群聊高信噪比 UI 与工位详情联动
-- [ ] **MA-2-04 前端团队子模式切换、群聊主频道与阶段 2 E2E 验收**
+- [x] **MA-2-04 前端团队子模式切换、群聊主频道与阶段 2 E2E 验收**
   - **依赖**：`MA-1-06`, `MA-2-02`, `MA-2-03`
   - **范围**：
     - `TopBar.tsx` 在团队模式下提供 `工作流 | 群聊` 紧凑子模式开关。

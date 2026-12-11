@@ -1,4 +1,4 @@
-import type { MultiAgentConfig, NodeRole, NormalizedEvent, Task, TaskNode } from '@crewdesk/shared';
+import type { CrewMember, MultiAgentConfig, NodeRole, NormalizedEvent, Task, TaskNode } from '@crewdesk/shared';
 
 export type AgentActivity =
   | 'idle'
@@ -31,6 +31,7 @@ export interface DeskSlot {
   engineId: string;
   node: TaskNode | null;
   standbyLabel?: string;
+  handleBadge?: string;
   /** 百分比横坐标（8..92），用于场景绝对定位与纸飞机特效轨迹计算。 */
   xPct: number;
   /** 百分比纵坐标（36..78）。 */
@@ -319,6 +320,88 @@ export function computeOfficeLayout(
       role: 'reviewer',
       engineId: node.engineId,
       node,
+      xPct: 86,
+      yPct: reviewers.length === 1 ? 58 : 44 + idx * 24,
+    });
+  });
+
+  return slots;
+}
+
+/**
+ * 为群聊模式计算持久化成员工位布局：
+ * - `@boss` / 只读规划者靠左（x ≈ 14%）
+ * - 审阅者靠右（x ≈ 86%）
+ * - 其余开发协作者居中均匀分布（超 3 人自动分两排）
+ */
+export function computeGroupChatLayout(
+  members: readonly CrewMember[],
+  nodes: readonly TaskNode[],
+): DeskSlot[] {
+  if (members.length === 0) return [];
+  const nodeById = new Map(nodes.map((n) => [n.id, n]));
+
+  const inferRole = (m: CrewMember): NodeRole => {
+    const h = m.handle.toLowerCase();
+    if (h.includes('boss') || h.includes('arch') || h.includes('lead')) return 'boss';
+    if (!m.writable || h.includes('review')) return 'reviewer';
+    return 'worker';
+  };
+
+  const bosses: CrewMember[] = [];
+  const builders: CrewMember[] = [];
+  const reviewers: CrewMember[] = [];
+
+  for (const member of members) {
+    const role = inferRole(member);
+    if (role === 'boss') bosses.push(member);
+    else if (role === 'reviewer') reviewers.push(member);
+    else builders.push(member);
+  }
+
+  const slots: DeskSlot[] = [];
+  const toNode = (m: CrewMember): TaskNode | null => nodeById.get(`crew:${m.id}`) ?? null;
+
+  bosses.forEach((m, idx) => {
+    slots.push({
+      id: m.id,
+      role: 'boss',
+      engineId: m.engineId,
+      node: toNode(m),
+      standbyLabel: m.displayName,
+      handleBadge: `@${m.handle}`,
+      xPct: 14,
+      yPct: bosses.length === 1 ? 58 : 44 + idx * 24,
+    });
+  });
+
+  const perRow = builders.length > 3 ? Math.ceil(builders.length / 2) : Math.max(1, builders.length);
+  builders.forEach((m, idx) => {
+    const row = Math.floor(idx / perRow);
+    const col = idx % perRow;
+    const colsInRow = row === 0 ? Math.min(perRow, builders.length) : builders.length - perRow;
+    const xPct = colsInRow === 1 ? 50 : 34 + (col / (colsInRow - 1)) * 32;
+    const yPct = builders.length > 3 ? (row === 0 ? 44 : 74) : 60;
+    slots.push({
+      id: m.id,
+      role: 'worker',
+      engineId: m.engineId,
+      node: toNode(m),
+      standbyLabel: m.displayName,
+      handleBadge: `@${m.handle}`,
+      xPct,
+      yPct,
+    });
+  });
+
+  reviewers.forEach((m, idx) => {
+    slots.push({
+      id: m.id,
+      role: 'reviewer',
+      engineId: m.engineId,
+      node: toNode(m),
+      standbyLabel: m.displayName,
+      handleBadge: `@${m.handle}`,
       xPct: 86,
       yPct: reviewers.length === 1 ? 58 : 44 + idx * 24,
     });

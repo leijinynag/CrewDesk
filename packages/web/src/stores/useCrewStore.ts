@@ -1,14 +1,20 @@
 import {
   BossPlanSchema,
+  CrewMemberSchema,
   DiffSnapshotSchema,
   ExternalAppIdSchema,
   ReviewResultSchema,
   TaskStatusSchema,
+  TeamMessageSchema,
+  TeamSubModeSchema,
   type ApprovePlanRequest,
+  type CreateCrewMemberRequest,
   type CreateProjectRequest,
   type CreateTaskPlanRequest,
   type CreateTaskRequest,
+  type CrewMember,
   type DiffSnapshot,
+  type DispatchPlanToWorkflowRequest,
   type EngineProfile,
   type ExternalAppId,
   type ExternalAppInfo,
@@ -23,6 +29,8 @@ import {
   type TaskNode,
   type TaskPlan,
   type TaskStatus,
+  type TeamMessage,
+  type TeamSubMode,
   type UpdateProjectRequest,
   type UpdateTaskConfigRequest,
   type UpdateTaskPlanRequest,
@@ -225,6 +233,8 @@ export interface CrewDataState {
   diffByTask: Record<string, DiffSnapshot | undefined>;
   handoffsByTask: Record<string, HandoffBundle[]>;
   plansByTask: Record<string, TaskPlan[]>;
+  crewByTask: Record<string, CrewMember[]>;
+  boardMessagesByTask: Record<string, TeamMessage[]>;
   sseStatus: SseConnectionStatus;
   probing: boolean;
   creatingProject: boolean;
@@ -258,6 +268,8 @@ export interface CrewDataState {
   reportModalOpen: boolean;
   plansDrawerOpen: boolean;
   savingPlan: boolean;
+  postingBoardMessage: boolean;
+  dispatchingPlan: boolean;
   generatingReport: boolean;
   landingBusy: boolean;
   lastLandResult: LandTaskResponse | null;
@@ -297,6 +309,17 @@ interface CrewActions {
   sendMessage(content: string, options?: SendMessageOptions): Promise<void>;
   stopActiveTask(): Promise<void>;
   toggleOrchestrationMode(mode: OrchestrationMode): Promise<void>;
+  switchTeamSubMode(subMode: TeamSubMode): Promise<void>;
+  postBoardMessage(content: string, planId?: string | null): Promise<TeamMessage | null>;
+  addCrewMember(req: CreateCrewMemberRequest): Promise<CrewMember | null>;
+  removeCrewMember(memberId: string): Promise<boolean>;
+  stopCrewMember(memberId: string): Promise<boolean>;
+  requestPlanReviewInChat(plan: TaskPlan, mentionHandles?: string[]): Promise<boolean>;
+  dispatchPlanToWorkflow(
+    taskId: string,
+    planId: string,
+    req?: DispatchPlanToWorkflowRequest,
+  ): Promise<boolean>;
   requestSwitchMode(mode: OrchestrationMode): void;
   requestSwitchEngine(targetEngineId?: string): void;
   closeContextSwitchModal(): void;
@@ -378,6 +401,19 @@ function upsertNode(nodes: TaskNode[], node: TaskNode): TaskNode[] {
   const index = nodes.findIndex((item) => item.id === node.id);
   if (index === -1) return [...nodes, node];
   return nodes.map((item) => (item.id === node.id ? node : item));
+}
+
+function upsertCrewMember(members: CrewMember[], member: CrewMember): CrewMember[] {
+  const index = members.findIndex((item) => item.id === member.id);
+  if (index === -1) return [...members, member];
+  return members.map((item) => (item.id === member.id ? member : item));
+}
+
+function upsertTeamMessage(messages: TeamMessage[], msg: TeamMessage): TeamMessage[] {
+  if (messages.some((item) => item.id === msg.id || item.seq === msg.seq)) {
+    return messages.map((item) => (item.id === msg.id || item.seq === msg.seq ? msg : item));
+  }
+  return [...messages, msg].sort((a, b) => a.seq - b.seq);
 }
 
 /** 从归一化事件中提取节点状态变化与气泡文案。 */
@@ -471,13 +507,58 @@ export function reduceTaskEvent(state: CrewDataState, event: NormalizedEvent): C
 
   if (event.type === 'task.status_changed') {
     const parsed = TaskStatusSchema.safeParse(event.payload?.status);
+    const subModeParsed = TeamSubModeSchema.safeParse(event.payload?.teamSubMode);
     if (parsed.success) {
       next = {
         ...next,
         tasks: next.tasks.map((task) =>
-          task.id === taskId ? { ...task, status: parsed.data, updatedAt: event.timestamp } : task,
+          task.id === taskId
+            ? {
+                ...task,
+                status: parsed.data,
+                ...(subModeParsed.success ? { teamSubMode: subModeParsed.data } : {}),
+                updatedAt: event.timestamp,
+              }
+            : task,
         ),
       };
+    }
+  }
+
+  if (event.type === 'board.message') {
+    const parsed = TeamMessageSchema.safeParse(event.payload?.message);
+    if (parsed.success) {
+      next = {
+        ...next,
+        boardMessagesByTask: {
+          ...next.boardMessagesByTask,
+          [taskId]: upsertTeamMessage(next.boardMessagesByTask[taskId] ?? [], parsed.data),
+        },
+      };
+    }
+  }
+
+  if (event.type === 'crew.updated') {
+    const removedId = event.payload?.removedMemberId;
+    if (typeof removedId === 'string' && removedId.length > 0) {
+      next = {
+        ...next,
+        crewByTask: {
+          ...next.crewByTask,
+          [taskId]: (next.crewByTask[taskId] ?? []).filter((m) => m.id !== removedId),
+        },
+      };
+    } else {
+      const parsed = CrewMemberSchema.safeParse(event.payload?.member);
+      if (parsed.success) {
+        next = {
+          ...next,
+          crewByTask: {
+            ...next.crewByTask,
+            [taskId]: upsertCrewMember(next.crewByTask[taskId] ?? [], parsed.data),
+          },
+        };
+      }
     }
   }
 
@@ -577,6 +658,8 @@ const initialDataState: CrewDataState = {
   diffByTask: {},
   handoffsByTask: {},
   plansByTask: {},
+  crewByTask: {},
+  boardMessagesByTask: {},
   sseStatus: 'disconnected',
   probing: false,
   creatingProject: false,
@@ -602,6 +685,8 @@ const initialDataState: CrewDataState = {
   reportModalOpen: false,
   plansDrawerOpen: false,
   savingPlan: false,
+  postingBoardMessage: false,
+  dispatchingPlan: false,
   generatingReport: false,
   landingBusy: false,
   lastLandResult: null,
@@ -740,6 +825,11 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
         diffByTask: { ...state.diffByTask, [taskId]: detail.diff },
         handoffsByTask: { ...state.handoffsByTask, [taskId]: detail.handoffs ?? [] },
         plansByTask: { ...state.plansByTask, [taskId]: detail.plans ?? [] },
+        crewByTask: { ...state.crewByTask, [taskId]: detail.crewMembers ?? [] },
+        boardMessagesByTask: {
+          ...state.boardMessagesByTask,
+          [taskId]: detail.boardMessages ?? [],
+        },
       }));
 
       const client = new TaskSSEClient({
@@ -747,8 +837,16 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
         initialSeq: lastSeq,
         onEvent: (event) => {
           const knownNode = (get().nodesByTask[event.taskId] ?? []).some((node) => node.id === event.nodeId);
+          const boardMsgPlanId =
+            event.type === 'board.message' &&
+            typeof event.payload?.message === 'object' &&
+            event.payload?.message !== null
+              ? (event.payload.message as { planId?: unknown }).planId
+              : null;
           const needsDetailRefresh =
             (event.type === 'node.started' && !knownNode) ||
+            (event.type === 'crew.updated' && !knownNode) ||
+            (typeof boardMsgPlanId === 'string' && boardMsgPlanId.length > 0) ||
             event.type === 'node.handoff' ||
             event.type === 'plan.ready' ||
             event.type === 'review.completed';
@@ -791,6 +889,15 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
                     plansByTask: {
                       ...state.plansByTask,
                       [event.taskId]: freshDetail.plans ?? state.plansByTask[event.taskId] ?? [],
+                    },
+                    crewByTask: {
+                      ...state.crewByTask,
+                      [event.taskId]: freshDetail.crewMembers ?? state.crewByTask[event.taskId] ?? [],
+                    },
+                    boardMessagesByTask: {
+                      ...state.boardMessagesByTask,
+                      [event.taskId]:
+                        freshDetail.boardMessages ?? state.boardMessagesByTask[event.taskId] ?? [],
                     },
                   }));
                 })
@@ -911,6 +1018,8 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
         const diffByTask = { ...state.diffByTask };
         const handoffsByTask = { ...state.handoffsByTask };
         const plansByTask = { ...state.plansByTask };
+        const crewByTask = { ...state.crewByTask };
+        const boardMessagesByTask = { ...state.boardMessagesByTask };
         const openChatNodeIdsByTask = { ...state.openChatNodeIdsByTask };
         const diffUnseenByTask = { ...state.diffUnseenByTask };
         for (const id of removedTaskIds) {
@@ -919,6 +1028,8 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
           delete diffByTask[id];
           delete handoffsByTask[id];
           delete plansByTask[id];
+          delete crewByTask[id];
+          delete boardMessagesByTask[id];
           delete openChatNodeIdsByTask[id];
           delete diffUnseenByTask[id];
         }
@@ -934,6 +1045,8 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
           diffByTask,
           handoffsByTask,
           plansByTask,
+          crewByTask,
+          boardMessagesByTask,
           openChatNodeIdsByTask,
           diffUnseenByTask,
           activeTaskId: activeRemoved ? null : state.activeTaskId,
@@ -1041,6 +1154,166 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
       }));
     } catch (error) {
       set({ errorBanner: toErrorMessage(error) });
+    }
+  },
+
+  switchTeamSubMode: async (subMode) => {
+    const taskId = get().activeTaskId;
+    if (taskId === null) return;
+
+    set({ errorBanner: null });
+    try {
+      const { task } = await api.updateTaskMode(taskId, 'multi', subMode);
+      const detail = await api.fetchTaskDetail(taskId);
+      set((state) => ({
+        tasks: state.tasks.map((item) => (item.id === taskId ? task : item)),
+        nodesByTask: { ...state.nodesByTask, [taskId]: detail.nodes },
+        crewByTask: { ...state.crewByTask, [taskId]: detail.crewMembers ?? [] },
+        boardMessagesByTask: { ...state.boardMessagesByTask, [taskId]: detail.boardMessages ?? [] },
+        openChatNodeIdsByTask: { ...state.openChatNodeIdsByTask, [taskId]: [] },
+        maximizedChatNodeId: null,
+      }));
+    } catch (error) {
+      set({ errorBanner: toErrorMessage(error) });
+    }
+  },
+
+  postBoardMessage: async (content, planId = null) => {
+    const taskId = get().activeTaskId;
+    if (taskId === null) return null;
+
+    set({ postingBoardMessage: true, errorBanner: null });
+    try {
+      const { message } = await api.postBoardMessage(taskId, { content, planId });
+      set((state) => ({
+        boardMessagesByTask: {
+          ...state.boardMessagesByTask,
+          [taskId]: upsertTeamMessage(state.boardMessagesByTask[taskId] ?? [], message),
+        },
+      }));
+      return message;
+    } catch (error) {
+      set({ errorBanner: toErrorMessage(error) });
+      return null;
+    } finally {
+      set({ postingBoardMessage: false });
+    }
+  },
+
+  addCrewMember: async (req) => {
+    const taskId = get().activeTaskId;
+    if (taskId === null) return null;
+
+    set({ errorBanner: null });
+    try {
+      const { member } = await api.createCrewMember(taskId, req);
+      const detail = await api.fetchTaskDetail(taskId);
+      set((state) => ({
+        crewByTask: {
+          ...state.crewByTask,
+          [taskId]: detail.crewMembers ?? upsertCrewMember(state.crewByTask[taskId] ?? [], member),
+        },
+        nodesByTask: { ...state.nodesByTask, [taskId]: detail.nodes },
+      }));
+      return member;
+    } catch (error) {
+      set({ errorBanner: toErrorMessage(error) });
+      return null;
+    }
+  },
+
+  removeCrewMember: async (memberId) => {
+    const taskId = get().activeTaskId;
+    if (taskId === null) return false;
+
+    set({ errorBanner: null });
+    try {
+      await api.deleteCrewMember(taskId, memberId);
+      set((state) => ({
+        crewByTask: {
+          ...state.crewByTask,
+          [taskId]: (state.crewByTask[taskId] ?? []).filter((m) => m.id !== memberId),
+        },
+      }));
+      return true;
+    } catch (error) {
+      set({ errorBanner: toErrorMessage(error) });
+      return false;
+    }
+  },
+
+  stopCrewMember: async (memberId) => {
+    const taskId = get().activeTaskId;
+    if (taskId === null) return false;
+
+    set({ errorBanner: null });
+    try {
+      await api.stopCrewMember(taskId, memberId);
+      const { members } = await api.fetchCrewMembers(taskId);
+      set((state) => ({
+        crewByTask: { ...state.crewByTask, [taskId]: members },
+      }));
+      return true;
+    } catch (error) {
+      set({ errorBanner: toErrorMessage(error) });
+      return false;
+    }
+  },
+
+  requestPlanReviewInChat: async (plan, mentionHandles) => {
+    const taskId = get().activeTaskId;
+    const task = get().tasks.find((t) => t.id === taskId);
+    if (taskId === null || task === undefined) return false;
+
+    if (task.orchestrationMode !== 'multi' || task.teamSubMode !== 'group_chat') {
+      await get().switchTeamSubMode('group_chat');
+    }
+
+    const members = get().crewByTask[taskId] ?? [];
+    const defaultTargets =
+      mentionHandles && mentionHandles.length > 0
+        ? mentionHandles
+        : members
+            .filter((m) => m.handle.toLowerCase().includes('review') || !m.writable)
+            .map((m) => m.handle)
+            .slice(0, 2);
+    const resolvedTargets =
+      defaultTargets.length > 0
+        ? defaultTargets
+        : members.length > 0
+          ? [members[0]!.handle]
+          : [];
+    const mentionPrefix = resolvedTargets.map((h) => `@${h}`).join(' ');
+    const content = [
+      mentionPrefix.length > 0 ? `${mentionPrefix} 请评审这份工程设计方案：` : '请大家评审这份工程设计方案：',
+      `方案 #${plan.seq}《${plan.title}》（${plan.markdownPath}）`,
+      '请检查目标拆解、跨仓库边界与验证命令是否完备，并给出修订建议。',
+    ].join('\n');
+
+    const sent = await get().postBoardMessage(content, plan.id);
+    if (sent !== null) {
+      set({ plansDrawerOpen: false });
+      return true;
+    }
+    return false;
+  },
+
+  dispatchPlanToWorkflow: async (taskId, planId, req = {}) => {
+    set({ dispatchingPlan: true, errorBanner: null });
+    try {
+      const { task, plan } = await api.dispatchPlanToWorkflow(taskId, planId, req);
+      const { plans } = await api.fetchTaskPlans(taskId);
+      set((state) => ({
+        tasks: state.tasks.map((item) => (item.id === taskId ? task : item)),
+        plansByTask: { ...state.plansByTask, [taskId]: plans },
+        plansDrawerOpen: false,
+      }));
+      return true;
+    } catch (error) {
+      set({ errorBanner: toErrorMessage(error) });
+      return false;
+    } finally {
+      set({ dispatchingPlan: false });
     }
   },
 
@@ -1448,6 +1721,10 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
         delete handoffsByTask[taskId];
         const plansByTask = { ...state.plansByTask };
         delete plansByTask[taskId];
+        const crewByTask = { ...state.crewByTask };
+        delete crewByTask[taskId];
+        const boardMessagesByTask = { ...state.boardMessagesByTask };
+        delete boardMessagesByTask[taskId];
         const openChatNodeIdsByTask = { ...state.openChatNodeIdsByTask };
         delete openChatNodeIdsByTask[taskId];
         const diffUnseenByTask = { ...state.diffUnseenByTask };
@@ -1462,6 +1739,8 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
           diffByTask,
           handoffsByTask,
           plansByTask,
+          crewByTask,
+          boardMessagesByTask,
           openChatNodeIdsByTask,
           diffUnseenByTask,
           activeTaskId: state.activeTaskId === taskId ? null : state.activeTaskId,

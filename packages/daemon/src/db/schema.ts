@@ -121,10 +121,45 @@ CREATE TABLE IF NOT EXISTS handoffs (
   created_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS crew_members (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  handle TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  engine_id TEXT NOT NULL,
+  model TEXT,
+  repo_alias TEXT NOT NULL DEFAULT 'primary',
+  writable INTEGER NOT NULL DEFAULT 1,
+  system_prompt TEXT NOT NULL DEFAULT '',
+  skill_paths_json TEXT NOT NULL DEFAULT '[]',
+  session_id TEXT,
+  last_read_msg_seq INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'waiting',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(task_id, handle)
+);
+
+CREATE TABLE IF NOT EXISTS team_messages (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  sender_type TEXT NOT NULL,
+  sender_handle TEXT NOT NULL,
+  content TEXT NOT NULL,
+  mentions_json TEXT NOT NULL DEFAULT '[]',
+  plan_id TEXT,
+  hop_count INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  UNIQUE(task_id, seq)
+);
+
 CREATE INDEX IF NOT EXISTS idx_task_nodes_task_id ON task_nodes(task_id);
 CREATE INDEX IF NOT EXISTS idx_task_plans_task_seq ON task_plans(task_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_task_seq ON events(task_id, seq);
 CREATE INDEX IF NOT EXISTS idx_handoffs_task_id ON handoffs(task_id);
+CREATE INDEX IF NOT EXISTS idx_crew_members_task_id ON crew_members(task_id);
+CREATE INDEX IF NOT EXISTS idx_team_messages_task_seq ON team_messages(task_id, seq);
 `;
 
 /** 预置引擎种子：首启动时幂等写入，状态先标记为 unknown，待后续探测切片更新。 */

@@ -3,12 +3,16 @@ import path from 'node:path';
 
 import {
   ApprovePlanRequestSchema,
+  CreateCrewMemberRequestSchema,
   CreateTaskPlanRequestSchema,
   CreateTaskRequestSchema,
+  DispatchPlanToWorkflowRequestSchema,
   GenerateReportRequestSchema,
   HandoffNodeRequestSchema,
   LandTaskRequestSchema,
+  PostBoardMessageRequestSchema,
   SendMessageRequestSchema,
+  UpdateCrewMemberRequestSchema,
   UpdateModeRequestSchema,
   UpdateTaskConfigRequestSchema,
   UpdateTaskPlanRequestSchema,
@@ -31,6 +35,7 @@ import { buildDefaultMultiAgentConfig } from '../orchestrator/bossPlanner.js';
 import type { HandoffService } from '../orchestrator/handoffService.js';
 import type { MultiAgentOrchestrator } from '../orchestrator/multiOrchestrator.js';
 import type { SingleAgentRunner } from '../orchestrator/singleRunner.js';
+import type { TeamBoardRouter } from '../orchestrator/teamBoardRouter.js';
 import type { ReportGenerator } from '../report/reportGenerator.js';
 
 export interface TaskRouteDeps {
@@ -39,6 +44,7 @@ export interface TaskRouteDeps {
   diffWatcher: DiffWatcherManager;
   singleRunner: SingleAgentRunner;
   multiOrchestrator: MultiAgentOrchestrator;
+  teamBoardRouter?: TeamBoardRouter;
   handoffService: HandoffService;
   reportGenerator: ReportGenerator;
   patchesDir?: string;
@@ -46,7 +52,16 @@ export interface TaskRouteDeps {
 
 /** 任务 CRUD / 消息 / 停止 / diff 路由。 */
 export function registerTaskRoutes(app: Hono, deps: TaskRouteDeps): void {
-  const { repos, eventBus, diffWatcher, singleRunner, multiOrchestrator, handoffService, reportGenerator } = deps;
+  const {
+    repos,
+    eventBus,
+    diffWatcher,
+    singleRunner,
+    multiOrchestrator,
+    teamBoardRouter,
+    handoffService,
+    reportGenerator,
+  } = deps;
 
   app.get('/api/tasks', (c) => {
     return c.json({ tasks: repos.listTasks() });
@@ -146,8 +161,10 @@ export function registerTaskRoutes(app: Hono, deps: TaskRouteDeps): void {
     const diff = await computeDiffSnapshot(task);
     const handoffs = repos.listHandoffs(taskId);
     const plans = repos.listTaskPlans(taskId);
+    const crewMembers = repos.listCrewMembers(taskId);
+    const boardMessages = repos.listTeamMessages(taskId, 0);
 
-    return c.json({ task, nodes, events, diff, handoffs, plans });
+    return c.json({ task, nodes, events, diff, handoffs, plans, crewMembers, boardMessages });
   });
 
   app.get('/api/tasks/:id/plans', (c) => {
@@ -173,6 +190,95 @@ export function registerTaskRoutes(app: Hono, deps: TaskRouteDeps): void {
     return c.json({ plan });
   });
 
+  app.post('/api/tasks/:id/plans/:planId/dispatch-workflow', async (c) => {
+    if (teamBoardRouter === undefined) {
+      return c.json({ error: 'internal_server_error', message: 'TeamBoardRouter 未初始化' }, 500);
+    }
+    const taskId = c.req.param('id');
+    const planId = c.req.param('planId');
+    const rawBody = await c.req.text();
+    const parsedInput: unknown = rawBody.trim().length === 0 ? {} : (JSON.parse(rawBody) as unknown);
+    const req = parseOrThrow(
+      DispatchPlanToWorkflowRequestSchema,
+      parsedInput,
+      'DispatchPlanToWorkflowRequest',
+    );
+    const result = await teamBoardRouter.dispatchPlanToWorkflow(taskId, planId, req);
+    return c.json(result);
+  });
+
+  app.get('/api/tasks/:id/board/messages', (c) => {
+    if (teamBoardRouter === undefined) {
+      return c.json({ error: 'internal_server_error', message: 'TeamBoardRouter 未初始化' }, 500);
+    }
+    const taskId = c.req.param('id');
+    const afterSeqRaw = c.req.query('afterSeq') ?? '0';
+    if (!/^\d+$/.test(afterSeqRaw)) {
+      return c.json({ error: 'invalid_after_seq', message: 'afterSeq 必须为非负整数' }, 400);
+    }
+    const afterSeq = Number(afterSeqRaw);
+    return c.json({ messages: teamBoardRouter.listMessages(taskId, afterSeq) });
+  });
+
+  app.post('/api/tasks/:id/board/messages', async (c) => {
+    if (teamBoardRouter === undefined) {
+      return c.json({ error: 'internal_server_error', message: 'TeamBoardRouter 未初始化' }, 500);
+    }
+    const taskId = c.req.param('id');
+    const req = parseOrThrow(PostBoardMessageRequestSchema, await c.req.json(), 'PostBoardMessageRequest');
+    const message = teamBoardRouter.postHumanMessage(taskId, req);
+    return c.json({ message }, 201);
+  });
+
+  app.get('/api/tasks/:id/crew', (c) => {
+    if (teamBoardRouter === undefined) {
+      return c.json({ error: 'internal_server_error', message: 'TeamBoardRouter 未初始化' }, 500);
+    }
+    const taskId = c.req.param('id');
+    return c.json({ members: teamBoardRouter.listCrew(taskId) });
+  });
+
+  app.post('/api/tasks/:id/crew', async (c) => {
+    if (teamBoardRouter === undefined) {
+      return c.json({ error: 'internal_server_error', message: 'TeamBoardRouter 未初始化' }, 500);
+    }
+    const taskId = c.req.param('id');
+    const req = parseOrThrow(CreateCrewMemberRequestSchema, await c.req.json(), 'CreateCrewMemberRequest');
+    const member = teamBoardRouter.addMember(taskId, req);
+    return c.json({ member }, 201);
+  });
+
+  app.patch('/api/tasks/:id/crew/:memberId', async (c) => {
+    if (teamBoardRouter === undefined) {
+      return c.json({ error: 'internal_server_error', message: 'TeamBoardRouter 未初始化' }, 500);
+    }
+    const taskId = c.req.param('id');
+    const memberId = c.req.param('memberId');
+    const req = parseOrThrow(UpdateCrewMemberRequestSchema, await c.req.json(), 'UpdateCrewMemberRequest');
+    const member = teamBoardRouter.updateMember(taskId, memberId, req);
+    return c.json({ member });
+  });
+
+  app.delete('/api/tasks/:id/crew/:memberId', (c) => {
+    if (teamBoardRouter === undefined) {
+      return c.json({ error: 'internal_server_error', message: 'TeamBoardRouter 未初始化' }, 500);
+    }
+    const taskId = c.req.param('id');
+    const memberId = c.req.param('memberId');
+    teamBoardRouter.removeMember(taskId, memberId);
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/tasks/:id/crew/:memberId/stop', (c) => {
+    if (teamBoardRouter === undefined) {
+      return c.json({ error: 'internal_server_error', message: 'TeamBoardRouter 未初始化' }, 500);
+    }
+    const taskId = c.req.param('id');
+    const memberId = c.req.param('memberId');
+    const stopped = teamBoardRouter.stopMember(taskId, memberId);
+    return c.json({ ok: true, stopped });
+  });
+
   app.patch('/api/tasks/:id/mode', async (c) => {
     const taskId = c.req.param('id');
     const task = repos.getTask(taskId);
@@ -190,9 +296,18 @@ export function registerTaskRoutes(app: Hono, deps: TaskRouteDeps): void {
 
     const updated = repos.updateTask(taskId, {
       orchestrationMode: req.orchestrationMode,
+      ...(req.teamSubMode === undefined ? {} : { teamSubMode: req.teamSubMode }),
       ...(defaultConfig === undefined ? {} : { multiAgentConfig: defaultConfig }),
       updatedAt: Date.now(),
     });
+
+    if (
+      (updated?.orchestrationMode ?? req.orchestrationMode) === 'multi' &&
+      (updated?.teamSubMode ?? req.teamSubMode) === 'group_chat' &&
+      teamBoardRouter !== undefined
+    ) {
+      teamBoardRouter.ensureCrewInitialized(taskId);
+    }
 
     return c.json({ task: updated ?? task });
   });
@@ -300,11 +415,12 @@ export function registerTaskRoutes(app: Hono, deps: TaskRouteDeps): void {
     }
 
     handoffService.cancelPendingFallback(taskId);
-    const [singleStopped, multiStopped] = await Promise.all([
+    const [singleStopped, multiStopped, boardStopped] = await Promise.all([
       singleRunner.stopTask(taskId),
       multiOrchestrator.stopTask(taskId),
+      teamBoardRouter?.pauseAll(taskId) ?? Promise.resolve(false),
     ]);
-    return c.json({ ok: true, stopped: singleStopped || multiStopped });
+    return c.json({ ok: true, stopped: singleStopped || multiStopped || boardStopped });
   });
 
   app.get('/api/tasks/:id/diff', async (c) => {
@@ -376,6 +492,7 @@ export function registerTaskRoutes(app: Hono, deps: TaskRouteDeps): void {
 
     await singleRunner.stopTask(taskId);
     await multiOrchestrator.stopTask(taskId);
+    await teamBoardRouter?.pauseAll(taskId);
     diffWatcher.unwatchTask(taskId);
 
     const cleanupWorktree = c.req.query('cleanupWorktree') ?? 'true';

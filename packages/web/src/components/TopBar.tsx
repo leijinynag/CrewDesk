@@ -1,6 +1,6 @@
 import type { ReactElement } from 'react';
 
-import type { OrchestrationMode, TaskStatus } from '@crewdesk/shared';
+import type { OrchestrationMode, TaskStatus, TeamSubMode } from '@crewdesk/shared';
 
 import { useCrewStore } from '../stores/useCrewStore';
 import { chipClassForTone, TASK_STATUS_META } from '../utils/statusMeta';
@@ -24,8 +24,10 @@ export function TopBar(): ReactElement {
   const nodesByTask = useCrewStore((state) => state.nodesByTask);
   const diffByTask = useCrewStore((state) => state.diffByTask);
   const plansByTask = useCrewStore((state) => state.plansByTask);
+  const crewByTask = useCrewStore((state) => state.crewByTask);
   const sseStatus = useCrewStore((state) => state.sseStatus);
   const requestSwitchMode = useCrewStore((state) => state.requestSwitchMode);
+  const switchTeamSubMode = useCrewStore((state) => state.switchTeamSubMode);
   const requestSwitchEngine = useCrewStore((state) => state.requestSwitchEngine);
   const stopActiveTask = useCrewStore((state) => state.stopActiveTask);
   const openTeamConfigModal = useCrewStore((state) => state.openTeamConfigModal);
@@ -40,6 +42,7 @@ export function TopBar(): ReactElement {
   const task = tasks.find((item) => item.id === activeTaskId);
   const nodes = activeTaskId === null ? [] : (nodesByTask[activeTaskId] ?? []);
   const taskPlans = activeTaskId === null ? [] : (plansByTask[activeTaskId] ?? []);
+  const crewMembers = activeTaskId === null ? [] : (crewByTask[activeTaskId] ?? []);
   const diff = activeTaskId === null ? undefined : diffByTask[activeTaskId];
   const pausedQuotaNode =
     nodes.find((node) => node.status === 'paused_quota') ??
@@ -49,7 +52,10 @@ export function TopBar(): ReactElement {
     (task.status === 'completed' || task.reportPath !== null || (diff?.files.length ?? 0) > 0);
   const engine = task === undefined ? undefined : engines.find((item) => item.id === task.defaultEngineId);
   const isMulti = task?.orchestrationMode === 'multi';
-  const isRunning = task !== undefined && RUNNING_STATUSES.includes(task.status);
+  const teamSubMode: TeamSubMode = task?.teamSubMode ?? 'workflow';
+  const isRunning =
+    task !== undefined &&
+    (RUNNING_STATUSES.includes(task.status) || crewMembers.some((m) => m.status === 'working'));
   const sseMeta = SSE_DOT_META[sseStatus] ?? SSE_DOT_META.disconnected;
 
   const setMode = (next: OrchestrationMode): void => {
@@ -143,6 +149,43 @@ export function TopBar(): ReactElement {
                 团队
               </button>
             </div>
+
+            {isMulti ? (
+              <div
+                role="group"
+                aria-label="团队子模式"
+                className="flex overflow-hidden rounded-[5px] border-2 border-[var(--px-border)] bg-[var(--px-surface-2)] text-[11px] font-bold text-[var(--px-ink)]"
+              >
+                <button
+                  type="button"
+                  aria-pressed={teamSubMode === 'workflow'}
+                  onClick={() => {
+                    if (teamSubMode !== 'workflow') void switchTeamSubMode('workflow');
+                  }}
+                  className={`px-2 py-1 transition ${
+                    teamSubMode === 'workflow'
+                      ? 'bg-[var(--px-maroon)] text-[var(--px-surface)]'
+                      : 'hover:bg-black/5'
+                  }`}
+                >
+                  工作流
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={teamSubMode === 'group_chat'}
+                  onClick={() => {
+                    if (teamSubMode !== 'group_chat') void switchTeamSubMode('group_chat');
+                  }}
+                  className={`px-2 py-1 transition ${
+                    teamSubMode === 'group_chat'
+                      ? 'bg-[var(--px-maroon)] text-[var(--px-surface)]'
+                      : 'hover:bg-black/5'
+                  }`}
+                >
+                  群聊
+                </button>
+              </div>
+            ) : null}
           </>
         ) : null}
 

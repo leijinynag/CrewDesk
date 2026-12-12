@@ -2,6 +2,7 @@ import {
   AbortError,
   awaitChildExit,
   createLinkedAbortController,
+  mergeProcessEnv,
   probeBinary,
   type AgentAdapter,
   type AgentRunOptions,
@@ -107,6 +108,7 @@ export class CustomCliAdapter implements AgentAdapter {
         command: binaryPath,
         args,
         cwd: options.cwd,
+        env: mergeProcessEnv(options.env),
         signal: linked.controller.signal,
       });
 

@@ -32,8 +32,10 @@ import {
   TaskNotFoundError,
 } from './orchestrator/singleRunner.js';
 import {
+  BoardUnauthorizedError,
   CrewMemberNotFoundError,
   CrewValidationError,
+  DeadlockDetectedError,
   TeamBoardRouter,
 } from './orchestrator/teamBoardRouter.js';
 import { registerEngineRoutes } from './routes/engines.js';
@@ -277,6 +279,14 @@ export function createDaemonApp(deps: DaemonAppDeps): Hono {
       return c.json({ error: 'plan_not_found', message: error.message }, 404);
     }
 
+    if (error instanceof BoardUnauthorizedError) {
+      return c.json({ error: 'unauthorized', message: error.message }, 401);
+    }
+
+    if (error instanceof DeadlockDetectedError) {
+      return c.json({ error: 'deadlock_detected', message: error.message, cycle: error.cycle }, 409);
+    }
+
     if (error instanceof TaskBusyError) {
       return c.json({ error: 'task_busy', message: error.message }, 409);
     }
@@ -471,6 +481,12 @@ export function createDaemonApp(deps: DaemonAppDeps): Hono {
 
       const unsubscribe = eventBus.subscribeAll((event) => {
         if (!highSignalEventSet.has(event.type)) return;
+        // 群聊消息仅在显式 @human 时才走全局高信号 SSE，防止成员互聊噪音污染全局流。
+        if (event.type === 'board.message') {
+          const msg = event.payload?.message as { mentions?: unknown } | undefined;
+          const mentions = Array.isArray(msg?.mentions) ? msg.mentions : [];
+          if (!mentions.includes('human')) return;
+        }
         enqueueGlobalEvent(event);
       });
 
@@ -601,6 +617,7 @@ export async function startDaemonServer(options: DaemonServerOptions = {}): Prom
   const port = typeof address === 'object' && address !== null && 'port' in address
     ? address.port
     : configuredPort;
+  teamBoardRouter.setBoardBaseUrl(`http://127.0.0.1:${port}`);
 
   let closed = false;
 

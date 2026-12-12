@@ -1,8 +1,10 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 import type {
+  AgentSayRequest,
+  AgentSayResponse,
   BossPlan,
   CreateCrewMemberRequest,
   CrewMember,
@@ -18,6 +20,7 @@ import type {
   TaskPlan,
   TeamMessage,
   UpdateCrewMemberRequest,
+  WaitBoardReplyResponse,
 } from '@crewdesk/shared';
 
 import type { NormalizedEventDraft } from '../adapters/base.js';
@@ -35,6 +38,11 @@ import {
   type SubWorktreeHandle,
 } from '../git/subWorktreeManager.js';
 import { buildDefaultMultiAgentConfig } from './bossPlanner.js';
+import {
+  buildMemberBoardEnv,
+  ensureCrewDeskSayBinary,
+  resolveCrewDeskBinDir,
+} from './crewdeskSayBin.js';
 import type { MultiAgentOrchestrator } from './multiOrchestrator.js';
 import { manifestToBossPlan, TaskPlanNotFoundError } from './planManager.js';
 import { parseBossOutputWithMarkdown, PlanValidationError } from './planParser.js';
@@ -60,6 +68,23 @@ export class CrewValidationError extends Error {
   }
 }
 
+export class BoardUnauthorizedError extends Error {
+  constructor(message = '缺少或无效的 CREWDESK_BOARD_TOKEN') {
+    super(message);
+    this.name = 'BoardUnauthorizedError';
+  }
+}
+
+export class DeadlockDetectedError extends Error {
+  readonly cycle: string[];
+
+  constructor(cycle: string[]) {
+    super(`检测到环形等待死锁 (${cycle.map((h) => `@${h}`).join(' -> ')})，已拒绝阻塞等待，请先结束本轮交接`);
+    this.name = 'DeadlockDetectedError';
+    this.cycle = cycle;
+  }
+}
+
 export interface TeamBoardRouterDeps {
   repos: CrewRepositories;
   eventBus: TaskEventBus;
@@ -68,10 +93,67 @@ export interface TeamBoardRouterDeps {
   diffWatcher: DiffWatcherManager;
   multiOrchestrator: MultiAgentOrchestrator;
   maxAutoHops?: number;
+  boardBinDir?: string;
+  boardBaseUrl?: string;
 }
 
 const DEFAULT_MAX_AUTO_HOPS = 6;
+const DEFAULT_WAIT_TIMEOUT_MS = 90_000;
+const MAX_WAIT_TIMEOUT_MS = 300_000;
 const RESERVED_HANDLES = new Set(['human', 'all', 'system']);
+
+function waitKey(taskId: string, handle: string): string {
+  return `${taskId}:${handle.trim().toLowerCase()}`;
+}
+
+/**
+ * 在内存等待图中检测是否存在从 `targetHandles` 回溯到 `waiterHandle` 的等待环。
+ *
+ * 为什么必须在挂起 `wait-reply` 前阻断环路：
+ * - 若 `@frontend` 正在等待 `@backend` 回复，而 `@backend` 途中也调用 `--wait @frontend`，
+ *   双方进程会相互永久阻塞直到超时；通过环路预检可立即抛出 409 让后来者先退让结束回合。
+ */
+export function detectWaitCycle(
+  waitingOn: ReadonlyMap<string, ReadonlySet<string>>,
+  taskId: string,
+  waiterHandle: string,
+  targetHandles: readonly string[],
+): string[] | null {
+  const waiterLower = waiterHandle.trim().toLowerCase();
+  if (waiterLower.length === 0) return null;
+
+  const queue: Array<{ handle: string; path: string[] }> = [];
+  const visited = new Set<string>();
+
+  for (const rawTarget of targetHandles) {
+    const target = rawTarget.trim().toLowerCase();
+    if (target.length === 0 || target === 'human') continue;
+    if (target === waiterLower) {
+      return [waiterLower, target];
+    }
+    if (!visited.has(target)) {
+      visited.add(target);
+      queue.push({ handle: target, path: [waiterLower, target] });
+    }
+  }
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    const deps = waitingOn.get(waitKey(taskId, current.handle));
+    if (deps === undefined) continue;
+    for (const next of deps) {
+      if (next === waiterLower) {
+        return [...current.path, waiterLower];
+      }
+      if (!visited.has(next)) {
+        visited.add(next);
+        queue.push({ handle: next, path: [...current.path, next] });
+      }
+    }
+  }
+
+  return null;
+}
 const MAX_SKILL_FILE_CHARS = 4000;
 const MAX_TOTAL_SKILL_CHARS = 10_000;
 
@@ -255,11 +337,66 @@ export class TeamBoardRouter {
   private readonly runningTurns = new Set<Promise<void>>();
   private readonly pendingWakeups = new Map<string, number>();
   private readonly mergeChains = new Map<string, Promise<void>>();
+  private readonly boardTokens = new Map<string, string>();
+  private readonly memberCurrentHops = new Map<string, number>();
+  private readonly waitingOn = new Map<string, Set<string>>();
+  private readonly waiters = new Map<
+    string,
+    {
+      taskId: string;
+      afterSeq: number;
+      forHandleLower: string;
+      fromHandlesLower: Set<string>;
+      resolve: (outcome: WaitBoardReplyResponse) => void;
+      cleanup: () => void;
+    }
+  >();
   private readonly maxAutoHops: number;
+  private readonly boardBinDir: string;
+  private boardBaseUrl: string | null;
   private disposed = false;
 
   constructor(private readonly deps: TeamBoardRouterDeps) {
     this.maxAutoHops = deps.maxAutoHops ?? DEFAULT_MAX_AUTO_HOPS;
+    this.boardBinDir = deps.boardBinDir ?? resolveCrewDeskBinDir();
+    this.boardBaseUrl = deps.boardBaseUrl ?? null;
+  }
+
+  setBoardBaseUrl(url: string): void {
+    this.boardBaseUrl = url.replace(/\/+$/, '');
+    ensureCrewDeskSayBinary(this.boardBinDir);
+  }
+
+  getBoardBinDir(): string {
+    return this.boardBinDir;
+  }
+
+  getOrCreateBoardToken(taskId: string): string {
+    let token = this.boardTokens.get(taskId);
+    if (token === undefined) {
+      token = randomBytes(32).toString('hex');
+      this.boardTokens.set(taskId, token);
+    }
+    return token;
+  }
+
+  verifyBoardToken(taskId: string, candidate: string | undefined): void {
+    if (candidate === undefined || candidate.length === 0) {
+      throw new BoardUnauthorizedError();
+    }
+    const expected = this.boardTokens.get(taskId);
+    if (expected === undefined) {
+      throw new BoardUnauthorizedError('该任务尚未颁布或已失效的群聊网关令牌');
+    }
+    const a = Buffer.from(candidate, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      throw new BoardUnauthorizedError();
+    }
+  }
+
+  private resolveMaxAutoHops(task: Task): number {
+    return task.multiAgentConfig?.maxAutoHops ?? this.maxAutoHops;
   }
 
   private getTaskProject(task: Task): Project | undefined {
@@ -323,6 +460,75 @@ export class TeamBoardRouter {
       summary: `@${message.senderHandle}: ${summarizeLine(message.content)}`,
       payload: { message },
     });
+    this.notifyWaitersForMessage(message);
+  }
+
+  private matchesWaiter(
+    msg: TeamMessage,
+    waiter: { afterSeq: number; forHandleLower: string; fromHandlesLower: Set<string> },
+  ): boolean {
+    if (msg.seq <= waiter.afterSeq) return false;
+    if (msg.senderType === 'system') return false;
+    const senderLower = msg.senderHandle.trim().toLowerCase();
+    if (senderLower === waiter.forHandleLower) return false;
+    if (waiter.fromHandlesLower.size > 0) {
+      return waiter.fromHandlesLower.has(senderLower);
+    }
+    return true;
+  }
+
+  private notifyWaitersForMessage(msg: TeamMessage): void {
+    for (const [id, waiter] of this.waiters.entries()) {
+      if (waiter.taskId !== msg.taskId) continue;
+      if (!this.matchesWaiter(msg, waiter)) continue;
+      this.waiters.delete(id);
+      waiter.cleanup();
+      waiter.resolve({
+        replied: true,
+        timedOut: false,
+        cancelled: false,
+        messages: [msg],
+      });
+    }
+  }
+
+  private releaseWaitersForTask(taskId: string): number {
+    let count = 0;
+    for (const [id, waiter] of this.waiters.entries()) {
+      if (waiter.taskId !== taskId) continue;
+      this.waiters.delete(id);
+      waiter.cleanup();
+      waiter.resolve({
+        replied: false,
+        timedOut: false,
+        cancelled: true,
+        messages: [],
+      });
+      count += 1;
+    }
+    for (const key of this.waitingOn.keys()) {
+      if (key.startsWith(`${taskId}:`)) {
+        this.waitingOn.delete(key);
+      }
+    }
+    return count;
+  }
+
+  private releaseWaitersWaitingOnMember(taskId: string, memberHandle: string): void {
+    const targetLower = memberHandle.trim().toLowerCase();
+    for (const [id, waiter] of this.waiters.entries()) {
+      if (waiter.taskId !== taskId) continue;
+      if (waiter.fromHandlesLower.size > 0 && waiter.fromHandlesLower.has(targetLower)) {
+        this.waiters.delete(id);
+        waiter.cleanup();
+        waiter.resolve({
+          replied: false,
+          timedOut: false,
+          cancelled: true,
+          messages: [],
+        });
+      }
+    }
   }
 
   /** 按项目角色模板（或可用引擎默认配置）幂等初始化群聊常驻名册。 */
@@ -572,19 +778,19 @@ export class TeamBoardRouter {
     return false;
   }
 
-  /** 暂停指定任务下全部群聊成员并清空待消费队列。 */
-  async pauseAll(taskId: string): Promise<boolean> {
+  /** 暂停指定任务下全部群聊成员、释放挂起中的 wait-reply 并清空待消费队列。 */
+  async pauseAll(taskId: string): Promise<{ stoppedCount: number; releasedWaiters: number }> {
     const members = this.deps.repos.listCrewMembers(taskId);
-    let stoppedAny = false;
+    let stoppedCount = 0;
 
     for (const member of members) {
       if (this.pendingWakeups.delete(member.id)) {
-        stoppedAny = true;
+        stoppedCount += 1;
       }
       const controller = this.activeMembers.get(member.id);
       if (controller !== undefined) {
         controller.abort();
-        stoppedAny = true;
+        stoppedCount += 1;
       }
       if (member.status === 'working') {
         const updated =
@@ -594,12 +800,19 @@ export class TeamBoardRouter {
       }
     }
 
-    return stoppedAny;
+    const releasedWaiters = this.releaseWaitersForTask(taskId);
+    return { stoppedCount, releasedWaiters };
   }
 
   async stopAll(): Promise<void> {
     this.disposed = true;
     this.pendingWakeups.clear();
+    for (const [id, waiter] of this.waiters.entries()) {
+      this.waiters.delete(id);
+      waiter.cleanup();
+      waiter.resolve({ replied: false, timedOut: false, cancelled: true, messages: [] });
+    }
+    this.waitingOn.clear();
     for (const controller of this.activeMembers.values()) {
       controller.abort();
     }
@@ -632,6 +845,190 @@ export class TeamBoardRouter {
 
     this.scheduleMentionWakeups(task, members, mentions, 1);
     return msg;
+  }
+
+  /**
+   * 阶段 3 执行期实时通信：成员 CLI 在工作途中通过 `crewdesk-say` 调用本地网关发言或提问。
+   *
+   * 关键防护：
+   * 1. 若带 `expectReply`（`--wait`），先查 `waitingOn` 拒绝 `A -> B -> A` 环形死锁；
+   * 2. 按当前成员所在跳数检查 `maxAutoHops` 护栏，越界立刻停止唤醒下游并通知 `@human`。
+   */
+  handleAgentSay(taskId: string, req: AgentSayRequest): AgentSayResponse {
+    const task = this.deps.repos.getTask(taskId);
+    if (task === undefined) {
+      throw new TaskNotFoundError(taskId);
+    }
+
+    const members = this.ensureCrewInitialized(taskId);
+    const senderLower = req.senderHandle.trim().toLowerCase();
+    const senderMember = members.find((m) => m.handle.toLowerCase() === senderLower);
+    const canonicalSender = senderMember?.handle ?? req.senderHandle.trim();
+
+    const parsedMentions = extractMentions(req.content, members);
+    const explicitMentions: string[] = [];
+    for (const raw of req.targetHandles ?? []) {
+      const cleaned = raw.trim().replace(/^@+/, '').toLowerCase();
+      if (cleaned === 'human') {
+        explicitMentions.push('human');
+        continue;
+      }
+      const matched = members.find((m) => m.handle.toLowerCase() === cleaned);
+      if (matched !== undefined) explicitMentions.push(matched.handle);
+    }
+    const mentions = Array.from(new Set([...parsedMentions, ...explicitMentions]));
+    const agentTargets = mentions.filter(
+      (h) => h.toLowerCase() !== 'human' && h.toLowerCase() !== senderLower,
+    );
+
+    if (req.expectReply && agentTargets.length > 0) {
+      const cycle = detectWaitCycle(this.waitingOn, taskId, canonicalSender, agentTargets);
+      if (cycle !== null) {
+        throw new DeadlockDetectedError(cycle);
+      }
+    }
+
+    const baseHop = this.memberCurrentHops.get(waitKey(taskId, canonicalSender)) ?? 1;
+    const maxHops = this.resolveMaxAutoHops(task);
+
+    const msg = this.deps.repos.createTeamMessage({
+      taskId,
+      senderType: 'member',
+      senderHandle: canonicalSender,
+      content: req.content,
+      mentions,
+      planId: req.planId ?? null,
+      hopCount: baseHop,
+    });
+    this.publishBoardMessage(msg);
+
+    if (agentTargets.length > 0 && baseHop >= maxHops) {
+      this.postSystemWarning(taskId, `@human 已连续自动协作 ${maxHops} 轮，请确认方向后继续`);
+      return {
+        message: msg,
+        wokenHandles: [],
+        hopLimitReached: true,
+      };
+    }
+
+    if (agentTargets.length > 0) {
+      this.scheduleMentionWakeups(task, members, agentTargets, baseHop + 1);
+    }
+
+    return {
+      message: msg,
+      wokenHandles: agentTargets,
+      hopLimitReached: false,
+    };
+  }
+
+  /** 事件驱动挂起等待被 `@` 队友回复；无轮询开销，支持环路预检、超时优雅退出与暂停唤醒。 */
+  async waitForReply(
+    taskId: string,
+    opts: {
+      afterSeq: number;
+      forHandle: string;
+      fromHandles?: readonly string[];
+      timeoutMs?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<WaitBoardReplyResponse> {
+    if (this.deps.repos.getTask(taskId) === undefined) {
+      throw new TaskNotFoundError(taskId);
+    }
+
+    const forHandleLower = opts.forHandle.trim().toLowerCase();
+    const fromHandlesLower = new Set(
+      (opts.fromHandles ?? [])
+        .map((h) => h.trim().replace(/^@+/, '').toLowerCase())
+        .filter((h) => h.length > 0 && h !== 'human' && h !== forHandleLower),
+    );
+
+    // 1. 先检查已有增量消息（消除 POST agent-say 与 GET wait-reply 之间的时间窗竞态）。
+    const existing = this.deps.repos.listTeamMessages(taskId, opts.afterSeq);
+    const matchedExisting = existing.filter((m) =>
+      this.matchesWaiter(m, { afterSeq: opts.afterSeq, forHandleLower, fromHandlesLower }),
+    );
+    if (matchedExisting.length > 0) {
+      return {
+        replied: true,
+        timedOut: false,
+        cancelled: false,
+        messages: matchedExisting,
+      };
+    }
+
+    if (signal?.aborted) {
+      return { replied: false, timedOut: false, cancelled: true, messages: [] };
+    }
+
+    // 2. 环形死锁二次防御（防止不经 expectReply 直接调 wait-reply 形成死锁）。
+    if (fromHandlesLower.size > 0) {
+      const cycle = detectWaitCycle(this.waitingOn, taskId, opts.forHandle, [...fromHandlesLower]);
+      if (cycle !== null) {
+        throw new DeadlockDetectedError(cycle);
+      }
+    }
+
+    const timeoutMs = Math.min(
+      MAX_WAIT_TIMEOUT_MS,
+      Math.max(100, opts.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
+    );
+    const wKey = waitKey(taskId, opts.forHandle);
+    const waiterId = randomUUID();
+
+    let existingDeps = this.waitingOn.get(wKey);
+    if (existingDeps === undefined) {
+      existingDeps = new Set<string>();
+      this.waitingOn.set(wKey, existingDeps);
+    }
+    const addedTargets: string[] = [];
+    for (const target of fromHandlesLower) {
+      if (!existingDeps.has(target)) {
+        existingDeps.add(target);
+        addedTargets.push(target);
+      }
+    }
+
+    return new Promise<WaitBoardReplyResponse>((resolve) => {
+      let settled = false;
+
+      const cleanup = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        const set = this.waitingOn.get(wKey);
+        if (set !== undefined) {
+          for (const t of addedTargets) set.delete(t);
+          if (set.size === 0) this.waitingOn.delete(wKey);
+        }
+      };
+
+      const onAbort = (): void => {
+        this.waiters.delete(waiterId);
+        cleanup();
+        resolve({ replied: false, timedOut: false, cancelled: true, messages: [] });
+      };
+
+      const timer = setTimeout(() => {
+        this.waiters.delete(waiterId);
+        cleanup();
+        resolve({ replied: false, timedOut: true, cancelled: false, messages: [] });
+      }, timeoutMs);
+      timer.unref?.();
+
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      this.waiters.set(waiterId, {
+        taskId,
+        afterSeq: opts.afterSeq,
+        forHandleLower,
+        fromHandlesLower,
+        resolve,
+        cleanup,
+      });
+    });
   }
 
   private scheduleMentionWakeups(
@@ -741,6 +1138,7 @@ export class TeamBoardRouter {
 
     const controller = new AbortController();
     this.activeMembers.set(memberId, controller);
+    this.memberCurrentHops.set(waitKey(taskId, member.handle), hopCount);
 
     const node = this.syncCompanionNode(task, member);
     const startedAt = Date.now();
@@ -828,6 +1226,17 @@ export class TeamBoardRouter {
         }
       };
 
+      const boardEnv =
+        this.boardBaseUrl !== null
+          ? buildMemberBoardEnv({
+              binDir: this.boardBinDir,
+              boardUrl: this.boardBaseUrl,
+              boardToken: this.getOrCreateBoardToken(taskId),
+              taskId,
+              memberHandle: member.handle,
+            })
+          : undefined;
+
       const runResult = await adapter.run({
         taskId,
         nodeId: node.id,
@@ -840,6 +1249,7 @@ export class TeamBoardRouter {
         sessionDir: engine.adapterType === 'pi' ? getCrewDeskPiSessionDir() : undefined,
         extraArgs: engine.extraArgs,
         executionMode: member.writable ? 'auto' : 'readonly',
+        env: boardEnv,
         signal: controller.signal,
         onEvent,
       });
@@ -871,6 +1281,7 @@ export class TeamBoardRouter {
         this.finalizeMemberStatus(taskId, member, node, 'stopped', '已停止响应', {
           sessionId: runResult.sessionId ?? member.sessionId,
         });
+        this.releaseWaitersWaitingOnMember(taskId, member.handle);
         return;
       }
 
@@ -882,6 +1293,7 @@ export class TeamBoardRouter {
           taskId,
           `@human 成员 @${member.handle}（${engine.displayName}）触发额度或认证限流，请调整引擎后重新 @${member.handle}`,
         );
+        this.releaseWaitersWaitingOnMember(taskId, member.handle);
         return;
       }
 
@@ -891,6 +1303,7 @@ export class TeamBoardRouter {
           sessionId: runResult.sessionId ?? member.sessionId,
         });
         this.postSystemWarning(taskId, `成员 @${member.handle} 执行失败：${msg}`);
+        this.releaseWaitersWaitingOnMember(taskId, member.handle);
         return;
       }
 
@@ -944,10 +1357,11 @@ export class TeamBoardRouter {
         (h) => h.toLowerCase() !== 'human' && h.toLowerCase() !== member.handle.toLowerCase(),
       );
       if (downstreamMentions.length > 0) {
-        if (hopCount >= this.maxAutoHops) {
+        const maxHops = this.resolveMaxAutoHops(task);
+        if (hopCount >= maxHops) {
           this.postSystemWarning(
             taskId,
-            `@human 已连续自动协作 ${this.maxAutoHops} 轮，请确认方向后继续`,
+            `@human 已连续自动协作 ${maxHops} 轮，请确认方向后继续`,
           );
         } else {
           const refreshedTask = this.deps.repos.getTask(taskId) ?? task;
@@ -959,8 +1373,10 @@ export class TeamBoardRouter {
         const detail = error instanceof Error ? error.message : String(error);
         this.finalizeMemberStatus(taskId, member, node, 'waiting', `执行异常: ${detail}`, {});
         this.postSystemWarning(taskId, `成员 @${member.handle} 执行出错：${detail}`);
+        this.releaseWaitersWaitingOnMember(taskId, member.handle);
       }
     } finally {
+      this.memberCurrentHops.delete(waitKey(taskId, member.handle));
       if (subHandle !== null) {
         await cleanupSubWorktree(subHandle).catch(() => undefined);
       }
@@ -1077,6 +1493,17 @@ export class TeamBoardRouter {
       '2. 若需让某位队友接力跟进，在回复中显式写出 `@队友代号`；不需要队友接力时不要随意 `@`，等待 @human 决策即可；',
       '3. 若要产出或修订正式工程计划，请在回复中包含 ```markdown crewdesk-plan ... ``` 代码块（修订现有方案可写 ```markdown crewdesk-plan planId=<id>）。',
     );
+
+    if (this.boardBaseUrl !== null) {
+      lines.push(
+        '',
+        '【执行中实时群聊网关 `crewdesk-say`】',
+        '若你在执行代码或命令中途需要立即同步结论，或向同组队友发问并等待回复后再继续，可直接运行内置命令：',
+        '- 同步广播或接力：`crewdesk-say --to @队友代号 "消息内容"`',
+        '- 提问并阻塞等待对方回复后再继续：`crewdesk-say --to @队友代号 --wait "需要确认的问题"`',
+        '- 仅向群聊广播进展：`crewdesk-say "进展说明"`（遇阻塞需要人类介入时可 `--to @human`）。',
+      );
+    }
 
     return lines.join('\n');
   }

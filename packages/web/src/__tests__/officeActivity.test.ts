@@ -1,7 +1,13 @@
-import type { MultiAgentConfig, NormalizedEvent, Task, TaskNode } from '@crewdesk/shared';
+import type { CrewMember, MultiAgentConfig, NormalizedEvent, Task, TaskNode, TeamMessage } from '@crewdesk/shared';
 import { describe, expect, it } from 'vitest';
 
-import { computeOfficeLayout, deriveAgentActivity, deriveLiveBubble } from '../utils/officeActivity';
+import {
+  computeOfficeLayout,
+  deriveAgentActivity,
+  deriveCrewLiveBubble,
+  deriveCrewMemberActivity,
+  deriveLiveBubble,
+} from '../utils/officeActivity';
 
 function makeTask(overrides: Partial<Task> = {}): Task {
   return {
@@ -190,5 +196,91 @@ describe('officeActivity', () => {
     expect(slots).toHaveLength(7);
     const coords = new Set(slots.map((s) => `${s.xPct}:${s.yPct}`));
     expect(coords.size).toBe(7);
+  });
+
+  it('derives crew member desk activity and live speech bubbles in group_chat mode', () => {
+    const member: CrewMember = {
+      id: 'm-fe',
+      taskId: 't1',
+      handle: 'frontend',
+      displayName: '前端',
+      engineId: 'pi',
+      model: null,
+      repoAlias: 'primary',
+      writable: true,
+      systemPrompt: '',
+      skillPaths: [],
+      sessionId: null,
+      status: 'working',
+      lastReadMsgSeq: 0,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const node = makeNode({ id: 'crew:m-fe', status: 'working' });
+    const now = 20_000;
+
+    expect(
+      deriveCrewMemberActivity(
+        makeTask({ teamSubMode: 'group_chat' }),
+        member,
+        node,
+        [makeEvent({ nodeId: 'crew:m-fe', type: 'node.tool_call', payload: { tool: 'bash', command: 'pnpm test' }, timestamp: now - 1000 })],
+        now,
+      ),
+    ).toBe('running_cmd');
+
+    expect(
+      deriveCrewMemberActivity(
+        makeTask({ teamSubMode: 'group_chat' }),
+        { ...member, status: 'waiting' },
+        node,
+        [],
+        now,
+      ),
+    ).toBe('idle');
+
+    expect(
+      deriveCrewMemberActivity(
+        makeTask({ teamSubMode: 'group_chat' }),
+        { ...member, status: 'stopped' },
+        node,
+        [],
+        now,
+      ),
+    ).toBe('stopped');
+
+    const messages: TeamMessage[] = [
+      {
+        id: 'msg-1',
+        seq: 1,
+        taskId: 't1',
+        senderType: 'member',
+        senderHandle: 'frontend',
+        content: '**接口确认** 字段是 `userId`，准备修改表单。',
+        mentions: ['backend'],
+        planId: null,
+        hopCount: 1,
+        createdAt: now - 5_000,
+      },
+    ];
+
+    const speechBubble = deriveCrewLiveBubble(
+      { ...member, status: 'waiting' },
+      node,
+      [],
+      messages,
+      now,
+    );
+    expect(speechBubble?.kind).toBe('say');
+    expect(speechBubble?.text).toContain('接口确认');
+
+    const cmdBubble = deriveCrewLiveBubble(
+      member,
+      node,
+      [makeEvent({ nodeId: 'crew:m-fe', type: 'node.tool_call', summary: '运行 tests', payload: { tool: 'bash', command: 'pnpm test' }, timestamp: now - 1000 })],
+      messages,
+      now,
+    );
+    expect(cmdBubble?.kind).toBe('cmd');
   });
 });

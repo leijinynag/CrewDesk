@@ -1,4 +1,4 @@
-import { type NormalizedEvent, type Project, type Task } from '@crewdesk/shared';
+import { type NormalizedEvent, type Project, type Task, type TeamMessage } from '@crewdesk/shared';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
@@ -253,5 +253,71 @@ describe('desktopBridge 与 notificationCenter', () => {
     ];
     const ranked = rankCommandItems(cmdItems, '登录');
     expect(ranked.map((item) => item.id)).toEqual(['s2', 's1']);
+  });
+
+  it('evaluates board.message notifications only when non-human senders @human', () => {
+    const task = makeTask({ id: 'task-chat', title: '群聊协作项目' });
+    const ctx = {
+      task,
+      activeTaskId: 'task-chat',
+      isPageHidden: false,
+      notificationsEnabled: true,
+      now: 10_000,
+    };
+
+    const agentToAgent: TeamMessage = {
+      id: 'bm-1',
+      seq: 1,
+      taskId: 'task-chat',
+      senderType: 'member',
+      senderHandle: 'frontend',
+      content: '@backend 请确认接口返回字段',
+      mentions: ['backend'],
+      planId: null,
+      hopCount: 1,
+      createdAt: 9000,
+    };
+    expect(
+      evaluateTaskNotification(
+        makeEvent('board.message', { taskId: 'task-chat', payload: { message: agentToAgent } }),
+        ctx,
+      ),
+    ).toBeNull();
+
+    const humanSelf: TeamMessage = {
+      ...agentToAgent,
+      id: 'bm-2',
+      seq: 2,
+      senderType: 'human',
+      senderHandle: 'human',
+      content: '@human 自言自语测试',
+      mentions: ['human'],
+    };
+    expect(
+      evaluateTaskNotification(
+        makeEvent('board.message', { taskId: 'task-chat', payload: { message: humanSelf } }),
+        ctx,
+      ),
+    ).toBeNull();
+
+    const escalateHuman: TeamMessage = {
+      ...agentToAgent,
+      id: 'bm-3',
+      seq: 3,
+      senderType: 'system',
+      senderHandle: 'system',
+      content: '@human 已连续自动协作 6 轮，请确认方向后继续',
+      mentions: ['human'],
+    };
+    const notif = evaluateTaskNotification(
+      makeEvent('board.message', {
+        taskId: 'task-chat',
+        summary: '@system: @human 已连续自动协作 6 轮',
+        payload: { message: escalateHuman },
+      }),
+      ctx,
+    );
+    expect(notif?.title).toBe('群聊需要你确认 · 群聊协作项目');
+    expect(notif?.body).toContain('已连续自动协作 6 轮');
   });
 });

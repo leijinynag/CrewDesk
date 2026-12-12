@@ -1,4 +1,10 @@
-import { TaskStatusSchema, type NormalizedEvent, type Task, type TaskStatus } from '@crewdesk/shared';
+import {
+  TaskStatusSchema,
+  TeamMessageSchema,
+  type NormalizedEvent,
+  type Task,
+  type TaskStatus,
+} from '@crewdesk/shared';
 
 import type { HostNotificationPayload } from './desktopBridge';
 
@@ -123,6 +129,20 @@ export function evaluateTaskNotification(
     category = 'report.ready';
     title = `验收报告已生成 · ${taskTitle}`;
     body = '离线图文 HTML 验收报告已就绪';
+  } else if (event.type === 'board.message') {
+    const parsedMsg = TeamMessageSchema.safeParse(event.payload?.message);
+    if (
+      parsedMsg.success &&
+      parsedMsg.data.senderType !== 'human' &&
+      parsedMsg.data.mentions.some((m) => m.toLowerCase() === 'human')
+    ) {
+      category = 'board.human_mention';
+      title = `群聊需要你确认 · ${taskTitle}`;
+      body =
+        event.summary.trim().length > 0
+          ? event.summary
+          : `@${parsedMsg.data.senderHandle} 在群聊中提到了你`;
+    }
   }
 
   if (category === null) return null;

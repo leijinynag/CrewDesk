@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
 import {
+  AgentSayRequestSchema,
   ApprovePlanRequestSchema,
   CreateCrewMemberRequestSchema,
   CreateTaskPlanRequestSchema,
@@ -230,6 +231,71 @@ export function registerTaskRoutes(app: Hono, deps: TaskRouteDeps): void {
     return c.json({ message }, 201);
   });
 
+  app.post('/api/tasks/:id/board/agent-say', async (c) => {
+    if (teamBoardRouter === undefined) {
+      return c.json({ error: 'internal_server_error', message: 'TeamBoardRouter 未初始化' }, 500);
+    }
+    const taskId = c.req.param('id');
+    teamBoardRouter.verifyBoardToken(taskId, c.req.header('x-crewdesk-board-token'));
+    const req = parseOrThrow(AgentSayRequestSchema, await c.req.json(), 'AgentSayRequest');
+    const result = teamBoardRouter.handleAgentSay(taskId, req);
+    return c.json(result, 201);
+  });
+
+  app.get('/api/tasks/:id/board/wait-reply', async (c) => {
+    if (teamBoardRouter === undefined) {
+      return c.json({ error: 'internal_server_error', message: 'TeamBoardRouter 未初始化' }, 500);
+    }
+    const taskId = c.req.param('id');
+    teamBoardRouter.verifyBoardToken(taskId, c.req.header('x-crewdesk-board-token'));
+    const afterSeqRaw = c.req.query('afterSeq') ?? '0';
+    if (!/^\d+$/.test(afterSeqRaw)) {
+      return c.json({ error: 'invalid_after_seq', message: 'afterSeq 必须为非负整数' }, 400);
+    }
+    const forHandle = (c.req.query('forHandle') ?? '').trim();
+    if (forHandle.length === 0) {
+      return c.json({ error: 'bad_request', message: 'wait-reply 必须提供 forHandle' }, 400);
+    }
+    const fromHandlesRaw = c.req.query('fromHandles') ?? '';
+    const fromHandles = fromHandlesRaw
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    const timeoutRaw = Number(c.req.query('timeoutMs') ?? '90000');
+    const timeoutMs = Number.isFinite(timeoutRaw) ? timeoutRaw : 90_000;
+
+    const ac = new AbortController();
+    const onAbort = (): void => ac.abort();
+    c.req.raw.signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      const outcome = await teamBoardRouter.waitForReply(
+        taskId,
+        {
+          afterSeq: Number(afterSeqRaw),
+          forHandle,
+          fromHandles,
+          timeoutMs,
+        },
+        ac.signal,
+      );
+      return c.json(outcome);
+    } finally {
+      c.req.raw.signal?.removeEventListener('abort', onAbort);
+    }
+  });
+
+  app.post('/api/tasks/:id/board/pause-all', async (c) => {
+    if (teamBoardRouter === undefined) {
+      return c.json({ error: 'internal_server_error', message: 'TeamBoardRouter 未初始化' }, 500);
+    }
+    const taskId = c.req.param('id');
+    if (repos.getTask(taskId) === undefined) {
+      return c.json({ error: 'task_not_found', message: `任务 ${taskId} 不存在` }, 404);
+    }
+    const result = await teamBoardRouter.pauseAll(taskId);
+    return c.json({ ok: true as const, ...result });
+  });
+
   app.get('/api/tasks/:id/crew', (c) => {
     if (teamBoardRouter === undefined) {
       return c.json({ error: 'internal_server_error', message: 'TeamBoardRouter 未初始化' }, 500);
@@ -415,11 +481,12 @@ export function registerTaskRoutes(app: Hono, deps: TaskRouteDeps): void {
     }
 
     handoffService.cancelPendingFallback(taskId);
-    const [singleStopped, multiStopped, boardStopped] = await Promise.all([
+    const [singleStopped, multiStopped, boardPause] = await Promise.all([
       singleRunner.stopTask(taskId),
       multiOrchestrator.stopTask(taskId),
-      teamBoardRouter?.pauseAll(taskId) ?? Promise.resolve(false),
+      teamBoardRouter?.pauseAll(taskId) ?? Promise.resolve({ stoppedCount: 0, releasedWaiters: 0 }),
     ]);
+    const boardStopped = boardPause.stoppedCount > 0 || boardPause.releasedWaiters > 0;
     return c.json({ ok: true, stopped: singleStopped || multiStopped || boardStopped });
   });
 

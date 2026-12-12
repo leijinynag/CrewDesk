@@ -6,6 +6,7 @@ import {
   createLinkedAbortController,
   formatToolCallSummary,
   isReadonlyExecutionMode,
+  mergeProcessEnv,
   normalizeModelFlag,
   probeBinary,
   safeJsonParse,
@@ -323,6 +324,7 @@ export class AgyAdapter implements AgentAdapter {
         command: binaryPath,
         args,
         cwd: options.cwd,
+        env: mergeProcessEnv(options.env),
         signal: linked.controller.signal,
       });
 

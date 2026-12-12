@@ -9,6 +9,7 @@ import {
   formatToolCallSummary,
   isReadonlyExecutionMode,
   isUnsupportedFlagError,
+  mergeProcessEnv,
   normalizeModelFlag,
   probeBinary,
   safeJsonParse,
@@ -323,6 +324,7 @@ export class ClaudeAdapter implements AgentAdapter {
         command: binaryPath,
         args,
         cwd: options.cwd,
+        env: mergeProcessEnv(options.env),
         signal: linked.controller.signal,
       });
 

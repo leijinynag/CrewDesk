@@ -159,6 +159,8 @@ export const MultiAgentConfigSchema = z.object({
   reviewerEngineId: z.string().min(1),
   reviewerModel: z.string().nullable().default(null),
   maxReviewRounds: z.number().int().min(1).max(5).default(2),
+  /** 群聊模式下 Agent 间自动 @ 协作最大跳数上限（未配置时默认 6 跳，防无限互聊）。 */
+  maxAutoHops: z.number().int().min(1).max(20).optional(),
   /** 可选自动备选链：限流时按顺序尝试切换到链中下一个健康引擎。 */
   fallbackChain: z.array(z.string().min(1)).optional(),
 });
@@ -660,6 +662,41 @@ export const DispatchPlanToWorkflowResponseSchema = z.object({
 });
 export type DispatchPlanToWorkflowResponse = z.infer<typeof DispatchPlanToWorkflowResponseSchema>;
 
+// ---------------------------------------------------------------------------
+// 阶段 3：执行期 crewdesk-say 本地网关与防死锁护栏
+// ---------------------------------------------------------------------------
+
+export const AgentSayRequestSchema = z.object({
+  senderHandle: z.string().min(1),
+  content: z.string().min(1),
+  targetHandles: z.array(z.string().min(1)).optional(),
+  expectReply: z.boolean().default(false),
+  planId: z.string().min(1).nullable().optional(),
+});
+export type AgentSayRequest = z.infer<typeof AgentSayRequestSchema>;
+
+export const AgentSayResponseSchema = z.object({
+  message: TeamMessageSchema,
+  wokenHandles: z.array(z.string().min(1)),
+  hopLimitReached: z.boolean(),
+});
+export type AgentSayResponse = z.infer<typeof AgentSayResponseSchema>;
+
+export const WaitBoardReplyResponseSchema = z.object({
+  replied: z.boolean(),
+  timedOut: z.boolean(),
+  cancelled: z.boolean(),
+  messages: z.array(TeamMessageSchema),
+});
+export type WaitBoardReplyResponse = z.infer<typeof WaitBoardReplyResponseSchema>;
+
+export const PauseAllBoardResponseSchema = z.object({
+  ok: z.literal(true),
+  stoppedCount: z.number().int().nonnegative(),
+  releasedWaiters: z.number().int().nonnegative(),
+});
+export type PauseAllBoardResponse = z.infer<typeof PauseAllBoardResponseSchema>;
+
 export const ProjectGitRemoteSchema = z.object({
   name: z.string().min(1),
   url: z.string().min(1),
@@ -849,6 +886,7 @@ export const HIGH_SIGNAL_EVENT_TYPES: readonly NormalizedEventType[] = [
   'review.completed',
   'report.ready',
   'task.landed',
+  'board.message',
 ] as const;
 
 // ---------------------------------------------------------------------------

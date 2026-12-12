@@ -8,6 +8,8 @@ import {
   computeGroupChatLayout,
   computeOfficeLayout,
   deriveAgentActivity,
+  deriveCrewLiveBubble,
+  deriveCrewMemberActivity,
   deriveLiveBubble,
 } from '../../utils/officeActivity';
 import { ROLE_LABEL } from '../../utils/statusMeta';
@@ -29,6 +31,7 @@ export function OfficeScene(): ReactElement | null {
   const nodesByTask = useCrewStore((state) => state.nodesByTask);
   const eventsByTask = useCrewStore((state) => state.eventsByTask);
   const crewByTask = useCrewStore((state) => state.crewByTask);
+  const boardMessagesByTask = useCrewStore((state) => state.boardMessagesByTask);
   const openChatNodeIdsByTask = useCrewStore((state) => state.openChatNodeIdsByTask);
   const officeHeight = useCrewStore((state) => state.officeHeight);
   const officeCollapsed = useCrewStore((state) => state.officeCollapsed);
@@ -43,6 +46,7 @@ export function OfficeScene(): ReactElement | null {
   const nodes = activeTaskId === null ? [] : (nodesByTask[activeTaskId] ?? []);
   const events = activeTaskId === null ? [] : (eventsByTask[activeTaskId] ?? []);
   const crewMembers = activeTaskId === null ? [] : (crewByTask[activeTaskId] ?? []);
+  const boardMessages = activeTaskId === null ? [] : (boardMessagesByTask[activeTaskId] ?? []);
   const openIds = activeTaskId === null ? [] : (openChatNodeIdsByTask[activeTaskId] ?? []);
 
   const isMulti = task?.orchestrationMode === 'multi';
@@ -158,9 +162,21 @@ export function OfficeScene(): ReactElement | null {
         <div className="relative z-10 h-full w-full">
           {slots.map((slot) => {
             const engine = engineById(slot.engineId);
+            const slotMember = isGroupChat
+              ? crewMembers.find((m) => m.id === slot.id)
+              : undefined;
             const activity =
-              slot.node !== null ? deriveAgentActivity(task, slot.node, events) : 'idle';
-            const bubble = slot.node !== null ? deriveLiveBubble(events, slot.node.id) : null;
+              slotMember !== undefined
+                ? deriveCrewMemberActivity(task, slotMember, slot.node, events)
+                : slot.node !== null
+                  ? deriveAgentActivity(task, slot.node, events)
+                  : 'idle';
+            const bubble =
+              slotMember !== undefined
+                ? deriveCrewLiveBubble(slotMember, slot.node, events, boardMessages)
+                : slot.node !== null
+                  ? deriveLiveBubble(events, slot.node.id)
+                  : null;
             const isOpen = slot.node !== null && openIds.includes(slot.node.id);
 
             return (

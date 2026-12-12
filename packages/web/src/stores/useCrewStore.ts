@@ -1130,10 +1130,19 @@ export const useCrewStore = create<CrewStore>()((set, get) => ({
   stopActiveTask: async () => {
     const taskId = get().activeTaskId;
     if (taskId === null) return;
+    const task = get().tasks.find((item) => item.id === taskId);
 
     set({ errorBanner: null });
     try {
-      await api.stopTask(taskId);
+      if (task?.orchestrationMode === 'multi' && task.teamSubMode === 'group_chat') {
+        await api.pauseAllBoard(taskId);
+        const { members } = await api.fetchCrewMembers(taskId);
+        set((state) => ({
+          crewByTask: { ...state.crewByTask, [taskId]: members },
+        }));
+      } else {
+        await api.stopTask(taskId);
+      }
       await get().refreshDiff();
     } catch (error) {
       set({ errorBanner: toErrorMessage(error) });

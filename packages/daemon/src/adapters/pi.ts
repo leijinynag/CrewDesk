@@ -13,6 +13,7 @@ import {
   formatToolCallSummary,
   isReadonlyExecutionMode,
   isUnsupportedFlagError,
+  mergeProcessEnv,
   normalizeModelFlag,
   probeBinary,
   safeJsonParse,
@@ -408,6 +409,7 @@ export class PiAdapter implements AgentAdapter {
         command: binaryPath,
         args,
         cwd: options.cwd,
+        env: mergeProcessEnv(options.env),
         signal: linked.controller.signal,
       });
       childRef = child;

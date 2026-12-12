@@ -23,6 +23,7 @@ import {
   OpenExternalRequestSchema,
   OpenExternalResponseSchema,
   OrchestrationModeSchema,
+  PauseAllBoardResponseSchema,
   PickDirectoryResponseSchema,
   PostBoardMessageRequestSchema,
   ProjectGitInfoSchema,
@@ -66,6 +67,7 @@ import {
   type OpenExternalRequest,
   type OpenExternalResponse,
   type OrchestrationMode,
+  type PauseAllBoardResponse,
   type PickDirectoryResponse,
   type PostBoardMessageRequest,
   type Project,
@@ -623,5 +625,15 @@ export function postBoardMessage(
     { method: 'POST', body: JSON.stringify(parsed) },
     TeamMessageResponseSchema,
     'TeamMessageResponse',
+  );
+}
+
+/** 急停群聊全员并释放阻塞中的 wait-reply 等待。 */
+export function pauseAllBoard(taskId: string): Promise<PauseAllBoardResponse> {
+  return requestJson(
+    `/api/tasks/${encodeURIComponent(taskId)}/board/pause-all`,
+    { method: 'POST' },
+    PauseAllBoardResponseSchema,
+    'PauseAllBoardResponse',
   );
 }

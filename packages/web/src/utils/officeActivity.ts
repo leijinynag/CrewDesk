@@ -1,4 +1,12 @@
-import type { CrewMember, MultiAgentConfig, NodeRole, NormalizedEvent, Task, TaskNode } from '@crewdesk/shared';
+import type {
+  CrewMember,
+  MultiAgentConfig,
+  NodeRole,
+  NormalizedEvent,
+  Task,
+  TaskNode,
+  TeamMessage,
+} from '@crewdesk/shared';
 
 export type AgentActivity =
   | 'idle'
@@ -408,4 +416,63 @@ export function computeGroupChatLayout(
   });
 
   return slots;
+}
+
+const CREW_CHAT_BUBBLE_WINDOW_MS = 45_000;
+
+/**
+ * 推导群聊常驻成员工位动画状态：
+ * - 工作中优先依据伴生节点事件流区分敲代码 / 跑命令 / 思考；
+ * - 未被 `@` 或已完成当前轮次回复则稳态回到 `idle` / `stopped`，不错误显示 workflow 的庆祝跳跃。
+ */
+export function deriveCrewMemberActivity(
+  task: Task,
+  member: CrewMember,
+  node: TaskNode | null,
+  events: NormalizedEvent[],
+  now = Date.now(),
+): AgentActivity {
+  if (member.status === 'stopped') return 'stopped';
+  if (member.status === 'waiting') return 'idle';
+  if (node !== null) {
+    return deriveAgentActivity(task, { ...node, status: 'working' }, events, now);
+  }
+  return 'thinking';
+}
+
+/**
+ * 推导群聊常驻工位实时气泡：
+ * 1. 成员正在运行命令 / 工具 / 报错时，优先复用实时事件气泡让用户一眼看到卡点；
+ * 2. 其余时间回显该成员最近 45 秒内往共享消息板发送的高信噪比发言摘要。
+ */
+export function deriveCrewLiveBubble(
+  member: CrewMember,
+  node: TaskNode | null,
+  events: NormalizedEvent[],
+  boardMessages: readonly TeamMessage[],
+  now = Date.now(),
+): LiveBubble | null {
+  if (member.status === 'working' && node !== null) {
+    const live = deriveLiveBubble(events, node.id);
+    if (live !== null && (live.kind === 'cmd' || live.kind === 'tool' || live.kind === 'error')) {
+      return live;
+    }
+  }
+
+  const handleLower = member.handle.trim().toLowerCase();
+  for (let i = boardMessages.length - 1; i >= 0; i -= 1) {
+    const msg = boardMessages[i];
+    if (msg === undefined || msg.senderType !== 'member') continue;
+    if (msg.senderHandle.trim().toLowerCase() !== handleLower) continue;
+    if (now - msg.createdAt > CREW_CHAT_BUBBLE_WINDOW_MS) break;
+    const summary = truncateText(stripMarkdown(msg.content));
+    if (summary.length > 0) {
+      return { kind: 'say', text: summary, at: msg.createdAt };
+    }
+  }
+
+  if (member.status === 'working' && node !== null) {
+    return deriveLiveBubble(events, node.id);
+  }
+  return null;
 }

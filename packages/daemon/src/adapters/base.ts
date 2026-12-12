@@ -38,6 +38,8 @@ export interface AgentRunOptions {
   jsonSchemaPath?: string;
   /** 执行模式：plan 只产出计划，readonly 只读研判/审阅，edit/auto 允许修改工作区。 */
   executionMode?: 'auto' | 'plan' | 'readonly' | 'edit';
+  /** 额外注入给子进程的环境变量（如 crewdesk-say 网关地址与一次性 Token）。 */
+  env?: Record<string, string>;
   /** 心跳超时阈值（毫秒）；未提供时回退环境变量 / 默认 5 分钟，<=0 关闭看门狗。 */
   heartbeatTimeoutMs?: number;
   signal: AbortSignal;
@@ -369,5 +371,14 @@ export async function probeBinary(
     available: true,
     version: firstLine,
     resolvedPath: resolveExecutable(binaryPath) ?? binaryPath,
+  };
+}
+
+/** 将可选额外环境变量（含前置 PATH）安全合并到当前进程环境中。 */
+export function mergeProcessEnv(extraEnv?: Record<string, string>): NodeJS.ProcessEnv {
+  if (extraEnv === undefined) return process.env;
+  return {
+    ...process.env,
+    ...extraEnv,
   };
 }

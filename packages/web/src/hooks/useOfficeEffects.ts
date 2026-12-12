@@ -1,6 +1,5 @@
+import { TeamMessageSchema, type NormalizedEvent } from '@crewdesk/shared';
 import { useEffect, useRef, useState } from 'react';
-
-import type { NormalizedEvent } from '@crewdesk/shared';
 
 import type { DeskSlot } from '../utils/officeActivity';
 
@@ -13,118 +12,169 @@ export type OfficeEffectItem =
       toX: number;
       toY: number;
       color: string;
+      accentColor: string;
       delayMs: number;
+      laneIndex: number;
+      label?: string;
     }
   | {
       id: string;
       kind: 'confetti';
     };
 
+const EFFECT_LIFETIME_MS = 1900;
+const MAX_CONCURRENT_PAPERS = 5;
+const HUMAN_COORDINATOR_ANCHOR = { xPct: 50, yPct: 16 };
+
+function findSlotByHandle(slots: readonly DeskSlot[], handle: string): DeskSlot | undefined {
+  const target = handle.trim().replace(/^@+/, '').toLowerCase();
+  if (target.length === 0) return undefined;
+  return slots.find(
+    (slot) => slot.handleBadge?.trim().replace(/^@+/, '').toLowerCase() === target,
+  );
+}
+
 /**
- * 将实时新到达的关键编排事件转化为一次性办公室特效（纸飞机、彩色纸屑）。
- *
- * 为什么必须记录初始游标：
- * - 切换任务或刷新页面时会一次性拉回历史 events，若不跳过初始历史，
- *   用户每次切任务都会被满屏重播的纸飞机和纸屑打扰。
+ * 监听高信号事件生成办公室瞬时粒子与点对点沟通轨迹（纸飞机 / 验收彩带），到点自动销毁。
  */
 export function useOfficeEffects(
   taskId: string | null,
-  events: NormalizedEvent[],
-  slots: DeskSlot[],
+  events: readonly NormalizedEvent[],
+  slots: readonly DeskSlot[],
 ): OfficeEffectItem[] {
   const [effects, setEffects] = useState<OfficeEffectItem[]>([]);
-  const lastSeqRef = useRef<{ taskId: string | null; seq: number }>({ taskId: null, seq: 0 });
+  const seenKeyRef = useRef<Set<string>>(new Set());
+  const hydratedTaskRef = useRef<string | null>(null);
   const timersRef = useRef<number[]>([]);
+  const laneCursorRef = useRef<number>(0);
 
   useEffect(() => {
     return () => {
-      for (const t of timersRef.current) {
-        window.clearTimeout(t);
+      for (const timer of timersRef.current) {
+        window.clearTimeout(timer);
       }
       timersRef.current = [];
     };
   }, []);
 
   useEffect(() => {
-    // 切换任务时直接同步当前最大 seq，不回放历史特效。
-    if (lastSeqRef.current.taskId !== taskId) {
-      const maxSeq = events.reduce((m, e) => Math.max(m, e.seq), 0);
-      lastSeqRef.current = { taskId, seq: maxSeq };
-      setEffects([]);
+    setEffects([]);
+    seenKeyRef.current = new Set();
+    hydratedTaskRef.current = null;
+    laneCursorRef.current = 0;
+  }, [taskId]);
+
+  useEffect(() => {
+    if (taskId === null) return;
+
+    // 首次切换进来只记历史水位，不把历史事件重放成动画
+    if (hydratedTaskRef.current !== taskId) {
+      hydratedTaskRef.current = taskId;
+      for (const ev of events) {
+        seenKeyRef.current.add(`${ev.seq}:${ev.type}`);
+      }
       return;
     }
 
-    const fresh = events.filter((e) => e.seq > lastSeqRef.current.seq);
-    if (fresh.length === 0) return;
-    lastSeqRef.current.seq = fresh[fresh.length - 1]?.seq ?? lastSeqRef.current.seq;
-
-    const bossSlot = slots.find((s) => s.role === 'boss');
-    const reviewerSlot = slots.find((s) => s.role === 'reviewer');
-    const workerSlots = slots.filter((s) => s.role === 'worker');
-
     const spawned: OfficeEffectItem[] = [];
 
-    for (const ev of fresh) {
-      if (ev.type === 'plan.approved' && bossSlot !== undefined) {
-        workerSlots.forEach((w, idx) => {
+    for (const ev of events) {
+      const key = `${ev.seq}:${ev.type}`;
+      if (seenKeyRef.current.has(key)) continue;
+      seenKeyRef.current.add(key);
+
+      if (ev.type === 'node.handoff') {
+        const fromSlot = slots.find((s) => s.node?.id === ev.nodeId);
+        const bossSlot = slots.find((s) => s.role === 'boss');
+        const reviewerSlot = slots.find((s) => s.role === 'reviewer');
+        const toSlot =
+          fromSlot?.role === 'boss'
+            ? (slots.find((s) => s.role === 'worker') ?? reviewerSlot)
+            : (reviewerSlot ?? bossSlot);
+        if (fromSlot !== undefined && toSlot !== undefined) {
+          const laneIndex = laneCursorRef.current % 3;
+          laneCursorRef.current += 1;
           spawned.push({
-            id: `paper-plan-${ev.seq}-${w.id}`,
+            id: `paper-${ev.seq}`,
             kind: 'paper',
-            fromX: bossSlot.xPct,
-            fromY: bossSlot.yPct,
-            toX: w.xPct,
-            toY: w.yPct,
-            color: '#F4C95D',
-            delayMs: idx * 180,
+            fromX: fromSlot.xPct,
+            fromY: fromSlot.yPct,
+            toX: toSlot.xPct,
+            toY: toSlot.yPct,
+            color: '#f4c95d',
+            accentColor: '#d97706',
+            delayMs: 0,
+            laneIndex,
+          });
+        }
+        continue;
+      }
+
+      if (ev.type === 'board.message') {
+        const parsedMsg = TeamMessageSchema.safeParse(ev.payload?.message);
+        if (!parsedMsg.success) continue;
+        const msg = parsedMsg.data;
+        if (msg.mentions.length === 0) continue;
+
+        const senderLower = msg.senderHandle.trim().toLowerCase();
+        const senderAnchor =
+          msg.senderType === 'human'
+            ? HUMAN_COORDINATOR_ANCHOR
+            : (findSlotByHandle(slots, senderLower) ?? HUMAN_COORDINATOR_ANCHOR);
+
+        msg.mentions.forEach((rawMention, index) => {
+          const targetLower = rawMention.trim().toLowerCase();
+          if (targetLower === senderLower) return;
+          const targetAnchor =
+            targetLower === 'human'
+              ? HUMAN_COORDINATOR_ANCHOR
+              : findSlotByHandle(slots, targetLower);
+          if (targetAnchor === undefined) return;
+
+          const laneIndex = laneCursorRef.current % 3;
+          laneCursorRef.current += 1;
+          const isHumanAlert = targetLower === 'human';
+          const isFromHuman = msg.senderType === 'human';
+
+          spawned.push({
+            id: `board-paper-${ev.seq}-${targetLower}`,
+            kind: 'paper',
+            fromX: senderAnchor.xPct,
+            fromY: senderAnchor.yPct,
+            toX: targetAnchor.xPct,
+            toY: targetAnchor.yPct,
+            color: isHumanAlert ? '#f59e0b' : isFromHuman ? '#fbbf24' : '#60a5fa',
+            accentColor: isHumanAlert ? '#b45309' : isFromHuman ? '#b45309' : '#2563eb',
+            delayMs: index * 110,
+            laneIndex,
+            label: `@${rawMention}`,
           });
         });
-      } else if (ev.type === 'node.completed' && reviewerSlot !== undefined) {
-        const source = workerSlots.find((w) => w.id === ev.nodeId);
-        if (source !== undefined) {
-          spawned.push({
-            id: `paper-done-${ev.seq}-${source.id}`,
-            kind: 'paper',
-            fromX: source.xPct,
-            fromY: source.yPct,
-            toX: reviewerSlot.xPct,
-            toY: reviewerSlot.yPct,
-            color: '#2F7D4E',
-            delayMs: 0,
-          });
-        }
-      } else if (ev.type === 'review.completed') {
-        const verdict = ev.payload?.reviewResult;
-        const isPass =
-          typeof verdict === 'object' &&
-          verdict !== null &&
-          'verdict' in verdict &&
-          (verdict as { verdict?: unknown }).verdict === 'PASS';
-        if (isPass) {
-          spawned.push({ id: `confetti-${ev.seq}`, kind: 'confetti' });
-        } else if (reviewerSlot !== undefined) {
-          workerSlots.forEach((w, idx) => {
-            spawned.push({
-              id: `paper-fix-${ev.seq}-${w.id}`,
-              kind: 'paper',
-              fromX: reviewerSlot.xPct,
-              fromY: reviewerSlot.yPct,
-              toX: w.xPct,
-              toY: w.yPct,
-              color: '#C83737',
-              delayMs: idx * 150,
-            });
-          });
-        }
+        continue;
+      }
+
+      if (ev.type === 'review.completed' && ev.payload?.verdict === 'PASS') {
+        spawned.push({
+          id: `confetti-${ev.seq}`,
+          kind: 'confetti',
+        });
       }
     }
 
     if (spawned.length === 0) return;
 
-    setEffects((prev) => [...prev, ...spawned]);
-    const ids = new Set(spawned.map((item) => item.id));
+    setEffects((prev) => {
+      const merged = [...prev, ...spawned];
+      const papers = merged.filter((item) => item.kind === 'paper');
+      if (papers.length <= MAX_CONCURRENT_PAPERS) return merged;
+      const keepPaperIds = new Set(papers.slice(-MAX_CONCURRENT_PAPERS).map((item) => item.id));
+      return merged.filter((item) => item.kind !== 'paper' || keepPaperIds.has(item.id));
+    });
+
+    const removeIds = new Set(spawned.map((item) => item.id));
     const timer = window.setTimeout(() => {
-      setEffects((prev) => prev.filter((item) => !ids.has(item.id)));
-    }, 2100);
+      setEffects((prev) => prev.filter((item) => !removeIds.has(item.id)));
+    }, EFFECT_LIFETIME_MS);
     timersRef.current.push(timer);
   }, [taskId, events, slots]);
 
